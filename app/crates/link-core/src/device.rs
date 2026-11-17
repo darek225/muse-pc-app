@@ -100,7 +100,13 @@ pub struct Device {
     pending: Mutex<HashMap<String, PendingEntry>>,
     out_sender: Mutex<Option<mpsc::UnboundedSender<String>>>,
     pubkey: Option<String>,
-    pairing_code: String,
+    /// Current pairing code; rotates after every completed pairing
+    /// (Slice E), so the field is interior-mutable.
+    pairing_code: std::sync::RwLock<String>,
+    /// Pinned paired-client pubkey (Slice E frame signing), set by
+    /// the relay's ClientKey frame. While a pin exists, only signed
+    /// request frames are accepted.
+    client_pin: RwLock<Option<String>>,
     key_generated: AtomicBool,
     key_events_audited: AtomicBool,
     procs: Arc<ProcRegistry>,
@@ -171,7 +177,8 @@ impl Device {
             pending: Mutex::new(HashMap::new()),
             out_sender: Mutex::new(None),
             pubkey,
-            pairing_code: pairing_code.clone(),
+            pairing_code: std::sync::RwLock::new(pairing_code.clone()),
+            client_pin: RwLock::new(None),
             key_generated: AtomicBool::new(generated),
             key_events_audited: AtomicBool::new(false),
             procs: ProcRegistry::new(),
@@ -190,8 +197,38 @@ impl Device {
     pub fn pubkey(&self) -> Option<&str> {
         self.pubkey.as_deref()
     }
-    pub fn pairing_code(&self) -> &str {
-        &self.pairing_code
+    pub fn pairing_code(&self) -> String {
+        self.pairing_code
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    /// Rotate the pairing code after a completed pairing (Slice E):
+    /// fresh code, fresh pairing.json, audit (link_id only, never
+    /// the code), console event, and a PairingCode frame so the
+    /// relay adopts the new expected code immediately.
+    async fn rotate_pairing_code(self: &Arc<Self>, out: &mpsc::UnboundedSender<String>) {
+        let code = gen_pairing_code();
+        if let Ok(mut cur) = self.pairing_code.write() {
+            *cur = code.clone();
+        }
+        let pairing = serde_json::json!({"code": code, "link_id": self.cfg.link_id});
+        let _ = tokio::fs::write(
+            self.cfg.data_dir.join("pairing.json"),
+            serde_json::to_string(&pairing).unwrap_or_default(),
+        )
+        .await;
+        let _ = self
+            .audit
+            .record(
+                "device",
+                "pairing_code_issued",
+                &format!("link_id={}", self.cfg.link_id),
+            )
+            .await;
+        (self.events)(DeviceEvent::PairingCode { code: code.clone() });
+        send(out, &Msg::PairingCode { code });
     }
 
     pub async fn set_paused(self: &Arc<Self>, paused: bool, actor: &str) {
@@ -498,7 +535,8 @@ impl Device {
                 token: self.cfg.token.clone(),
                 device_name: Some(self.cfg.device_name.clone()),
                 pubkey: self.pubkey.clone(),
-                pairing_code: Some(self.pairing_code.clone()),
+                pairing_code: Some(self.pairing_code()),
+                client_pubkey: None,
             },
         );
         let _ = self
@@ -518,7 +556,109 @@ impl Device {
         Ok(())
     }
 
+    /// Entry point for every inbound frame. Slice E signing gate:
+    /// relay control frames (ClientKey / PairingCompleted) are
+    /// handled here; Signed envelopes are verified against the
+    /// pinned client key and unwrapped; while a pin exists, any
+    /// unsigned request frame is refused. Everything else falls
+    /// through to handle_inner.
     async fn handle(self: &Arc<Self>, msg: Msg, out: &mpsc::UnboundedSender<String>) {
+        match msg {
+            Msg::ClientKey { pubkey } => {
+                match &pubkey {
+                    Some(pk) => {
+                        let _ = self
+                            .audit
+                            .record(
+                                "device",
+                                "client_key_pinned",
+                                &format!("pubkey_fp={}", crate::keys::fingerprint(pk)),
+                            )
+                            .await;
+                    }
+                    None => {
+                        let _ = self
+                            .audit
+                            .record("device", "client_key_cleared", "pin removed")
+                            .await;
+                    }
+                }
+                *self.client_pin.write().await = pubkey;
+            }
+            Msg::PairingCompleted => {
+                self.rotate_pairing_code(out).await;
+            }
+            Msg::Signed { payload, sig } => {
+                let pin = self.client_pin.read().await.clone();
+                let Some(pin) = pin else {
+                    // Signed frame but nothing pinned to verify
+                    // against (should not happen: the relay only
+                    // pins via pairing, then tells us).
+                    self.refuse_sig(out, None, "signed", "refused: bad signature")
+                        .await;
+                    return;
+                };
+                if !crate::keys::verify_hex(&pin, payload.as_bytes(), &sig) {
+                    let (id, ty) = parse_payload_meta(&payload);
+                    self.refuse_sig(out, id, ty, "refused: bad signature").await;
+                    return;
+                }
+                match serde_json::from_str::<Msg>(&payload) {
+                    Ok(inner) if !matches!(inner, Msg::Signed { .. }) => {
+                        self.handle_inner(inner, out).await;
+                    }
+                    _ => {
+                        self.refuse_sig(out, None, "signed", "refused: bad signature")
+                            .await;
+                    }
+                }
+            }
+            msg => {
+                if is_request_msg(&msg) {
+                    if self.client_pin.read().await.is_some() {
+                        let id = request_id_of(&msg).map(|s| s.to_string());
+                        self.refuse_sig(out, id, msg_type(&msg), "refused: unsigned request")
+                            .await;
+                        return;
+                    }
+                }
+                self.handle_inner(msg, out).await;
+            }
+        }
+    }
+
+    /// Audit + Error-frame a signing refusal. The audit detail
+    /// carries the reason and the inner frame type when parseable,
+    /// never the signature (Slice E, E6).
+    async fn refuse_sig(
+        &self,
+        out: &mpsc::UnboundedSender<String>,
+        id: Option<String>,
+        inner_type: &str,
+        reason: &str,
+    ) {
+        let _ = self
+            .audit
+            .record(
+                "device",
+                "sig_refused",
+                &format!("{reason} type={inner_type}"),
+            )
+            .await;
+        (self.events)(DeviceEvent::Refused {
+            id: id.clone(),
+            reason: reason.to_string(),
+        });
+        send(
+            out,
+            &Msg::Error {
+                id,
+                message: reason.to_string(),
+            },
+        );
+    }
+
+    async fn handle_inner(self: &Arc<Self>, msg: Msg, out: &mpsc::UnboundedSender<String>) {
         match msg {
             Msg::Ping => send(out, &Msg::Pong),
             Msg::SetPaused { paused } => {
@@ -902,5 +1042,93 @@ impl Device {
 fn send(out: &mpsc::UnboundedSender<String>, msg: &Msg) {
     if let Ok(text) = serde_json::to_string(msg) {
         let _ = out.send(text);
+    }
+}
+
+/// Client -> device request frames: the frames the Slice E signing
+/// gate protects. Device -> client frames, Ping, and relay control
+/// frames are not requests.
+fn is_request_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::Exec { .. }
+            | Msg::FileRead { .. }
+            | Msg::FileWrite { .. }
+            | Msg::FileList { .. }
+            | Msg::StateGet { .. }
+            | Msg::SetPaused { .. }
+            | Msg::ApprovalDecision { .. }
+            | Msg::ProcStart { .. }
+            | Msg::ProcList { .. }
+            | Msg::ProcKill { .. }
+            | Msg::McpList { .. }
+            | Msg::McpCall { .. }
+    )
+}
+
+fn request_id_of(msg: &Msg) -> Option<&str> {
+    match msg {
+        Msg::Exec { id, .. }
+        | Msg::FileRead { id, .. }
+        | Msg::FileWrite { id, .. }
+        | Msg::FileList { id, .. }
+        | Msg::StateGet { id }
+        | Msg::ProcStart { id, .. }
+        | Msg::ProcList { id }
+        | Msg::ProcKill { id, .. }
+        | Msg::McpList { id }
+        | Msg::McpCall { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+fn msg_type(msg: &Msg) -> &'static str {
+    match msg {
+        Msg::Hello { .. } => "hello",
+        Msg::Welcome { .. } => "welcome",
+        Msg::Error { .. } => "error",
+        Msg::Ping => "ping",
+        Msg::Pong => "pong",
+        Msg::Exec { .. } => "exec",
+        Msg::ExecOutput { .. } => "exec_output",
+        Msg::ExecDone { .. } => "exec_done",
+        Msg::FileRead { .. } => "file_read",
+        Msg::FileData { .. } => "file_data",
+        Msg::FileWrite { .. } => "file_write",
+        Msg::FileWritten { .. } => "file_written",
+        Msg::FileList { .. } => "file_list",
+        Msg::FileEntries { .. } => "file_entries",
+        Msg::StateGet { .. } => "state_get",
+        Msg::State { .. } => "state",
+        Msg::SetPaused { .. } => "set_paused",
+        Msg::ApprovalRequest { .. } => "approval_request",
+        Msg::ApprovalDecision { .. } => "approval_decision",
+        Msg::ApprovalResolved { .. } => "approval_resolved",
+        Msg::ProcStart { .. } => "proc_start",
+        Msg::ProcStarted { .. } => "proc_started",
+        Msg::ProcOutput { .. } => "proc_output",
+        Msg::ProcDone { .. } => "proc_done",
+        Msg::ProcList { .. } => "proc_list",
+        Msg::ProcEntries { .. } => "proc_entries",
+        Msg::ProcKill { .. } => "proc_kill",
+        Msg::ProcKilled { .. } => "proc_killed",
+        Msg::McpList { .. } => "mcp_list",
+        Msg::McpServers { .. } => "mcp_servers",
+        Msg::McpCall { .. } => "mcp_call",
+        Msg::McpResult { .. } => "mcp_result",
+        Msg::Signed { .. } => "signed",
+        Msg::ClientKey { .. } => "client_key",
+        Msg::PairingCompleted => "pairing_completed",
+        Msg::PairingCode { .. } => "pairing_code",
+    }
+}
+
+/// Best-effort (id, type) extraction from a signed payload whose
+/// signature failed: used only to address the refusal Error frame
+/// and to label the audit record.
+fn parse_payload_meta(payload: &str) -> (Option<String>, &'static str) {
+    match serde_json::from_str::<Msg>(payload) {
+        Ok(m) => (request_id_of(&m).map(|s| s.to_string()), msg_type(&m)),
+        Err(_) => (None, "unparseable"),
     }
 }
