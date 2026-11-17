@@ -22,12 +22,17 @@ async fn main() -> Result<()> {
             std::env::var("HOME").unwrap_or_else(|_| ".".into())
         ),
     ));
+    let approval_timeout_s: u64 = std::env::var("MUSE_APPROVAL_TIMEOUT_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
     let cfg = DeviceConfig {
         relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
         link_id: env_or("MUSE_LINK_ID", "dev-link"),
         token: env_or("MUSE_LINK_TOKEN", "dev-token"),
         device_name: env_or("MUSE_DEVICE_NAME", "DEV-PC"),
         data_dir,
+        approval_timeout_s,
     };
     let device = Device::new(
         cfg,

@@ -6,6 +6,8 @@ pub mod audit;
 pub mod device;
 pub mod exec;
 pub mod files;
+pub mod mcp;
+pub mod procs;
 pub mod protocol;
 pub mod tiers;
 
@@ -33,14 +35,19 @@ impl LinkState {
     }
 }
 
-/// Monotonic-ish unique id for dev protocol messages.
+/// Monotonic-ish unique id for dev protocol messages. The atomic
+/// counter keeps ids unique even for several minted in the same
+/// millisecond by the same process (approval / proc ids).
 pub fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("{prefix}-{ms}-{}", std::process::id())
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+    format!("{prefix}-{ms}-{}-{seq}", std::process::id())
 }
 
 pub fn now_ms() -> u128 {

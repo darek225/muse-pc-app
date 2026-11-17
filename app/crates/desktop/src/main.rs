@@ -6,6 +6,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use link_core::device::{Device, DeviceConfig, DeviceEvent};
+use link_core::protocol::Decision;
+use link_core::tiers::{Capability, Tier};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -39,6 +41,68 @@ async fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct PendingApprovalOut {
+    approval_id: String,
+    request_id: String,
+    capability: String,
+    detail: String,
+}
+
+#[tauri::command]
+async fn pending_approvals(state: State<'_, AppState>) -> Vec<PendingApprovalOut> {
+    state
+        .device
+        .pending_approvals()
+        .await
+        .into_iter()
+        .map(|p| PendingApprovalOut {
+            approval_id: p.approval_id,
+            request_id: p.request_id,
+            capability: p.capability,
+            detail: p.detail,
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn decide_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: String,
+) -> Result<bool, String> {
+    let parsed = match decision.as_str() {
+        "approve_once" => Decision::ApproveOnce,
+        "approve_always" => Decision::ApproveAlways,
+        "deny" => Decision::Deny,
+        _ => return Err(format!("unknown decision: {decision}")),
+    };
+    Ok(state.device.decide_approval(&approval_id, parsed).await)
+}
+
+#[tauri::command]
+async fn get_tiers(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::to_value(state.device.get_tiers().await).unwrap_or(serde_json::Value::Null)
+}
+
+#[tauri::command]
+async fn set_tier(
+    state: State<'_, AppState>,
+    capability: String,
+    tier: String,
+) -> Result<(), String> {
+    let cap = Capability::from_str(&capability)
+        .ok_or_else(|| format!("unknown capability: {capability}"))?;
+    let parsed = match tier.as_str() {
+        "allow" => Tier::Allow,
+        "ask" => Tier::Ask,
+        "never" => Tier::Never,
+        _ => return Err(format!("unknown tier: {tier}")),
+    };
+    state.device.set_tier(cap, parsed).await;
+    Ok(())
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
 }
@@ -50,12 +114,17 @@ fn main() {
             let device_name = std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "THIS PC".into());
+            let approval_timeout_s = std::env::var("MUSE_APPROVAL_TIMEOUT_S")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(120);
             let cfg = DeviceConfig {
                 relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
                 link_id: env_or("MUSE_LINK_ID", "dev-link"),
                 token: env_or("MUSE_LINK_TOKEN", "dev-token"),
                 device_name,
                 data_dir,
+                approval_timeout_s,
             };
             let handle = app.handle().clone();
             let connected = Arc::new(AtomicBool::new(false));
@@ -105,7 +174,14 @@ fn main() {
                 .build(app)?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![link_state, set_paused])
+        .invoke_handler(tauri::generate_handler![
+            link_state,
+            set_paused,
+            pending_approvals,
+            decide_approval,
+            get_tiers,
+            set_tier
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Muse PC");
 }

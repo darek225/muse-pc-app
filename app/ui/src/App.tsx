@@ -11,7 +11,31 @@ type DeviceEvent =
   | { kind: "exec_done"; id: string; exit_code: number | null; timed_out: boolean }
   | { kind: "refused"; id: string | null; reason: string }
   | { kind: "paused_changed"; paused: boolean }
-  | { kind: "file_op"; action: string; detail: string };
+  | { kind: "file_op"; action: string; detail: string }
+  | {
+      kind: "approval_requested";
+      approval_id: string;
+      request_id: string;
+      capability: string;
+      detail: string;
+    }
+  | { kind: "approval_resolved"; approval_id: string; decision: string }
+  | { kind: "pairing_code"; code: string };
+
+interface PendingApproval {
+  approval_id: string;
+  request_id: string;
+  capability: string;
+  detail: string;
+}
+
+type TierValue = "allow" | "ask" | "never";
+
+interface TiersState {
+  exec: TierValue;
+  file_read: TierValue;
+  file_write: TierValue;
+}
 
 interface LinkState {
   connected: boolean;
@@ -45,6 +69,13 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [deviceName, setDeviceName] = useState("THIS PC");
   const [job, setJob] = useState<Job | null>(null);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [tiers, setTiers] = useState<TiersState>({
+    exec: "ask",
+    file_read: "allow",
+    file_write: "ask",
+  });
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [record, setRecord] = useState<RecordEntry[]>([]);
   const [uptimeBase, setUptimeBase] = useState<number | null>(null);
   const [, setTick] = useState(0);
@@ -66,6 +97,24 @@ export default function App() {
         setPaused(st.paused);
         setDeviceName(st.device_name);
         if (st.connected) setUptimeBase(Date.now());
+        try {
+          const pending = await invoke<PendingApproval[]>("pending_approvals");
+          setApprovals(pending);
+        } catch {
+          // older core without approvals: leave the stack empty
+        }
+        try {
+          const t = await invoke<{ map: Record<string, TierValue> }>("get_tiers");
+          if (t && t.map) {
+            setTiers((prev) => ({
+              exec: t.map.exec ?? prev.exec,
+              file_read: t.map.file_read ?? prev.file_read,
+              file_write: t.map.file_write ?? prev.file_write,
+            }));
+          }
+        } catch {
+          // keep product defaults
+        }
         unlisten = await listen<DeviceEvent>("device-event", (e) => {
           const ev = e.payload;
           switch (ev.kind) {
@@ -119,6 +168,32 @@ export default function App() {
             case "file_op":
               pushRecord(`${ev.action}: ${ev.detail.slice(0, 48)}`);
               break;
+            case "approval_requested":
+              setApprovals((prev) =>
+                prev.some((a) => a.approval_id === ev.approval_id)
+                  ? prev
+                  : [
+                      ...prev,
+                      {
+                        approval_id: ev.approval_id,
+                        request_id: ev.request_id,
+                        capability: ev.capability,
+                        detail: ev.detail,
+                      },
+                    ]
+              );
+              pushRecord(`Approval requested: ${ev.capability}`, "accent");
+              break;
+            case "approval_resolved":
+              setApprovals((prev) =>
+                prev.filter((a) => a.approval_id !== ev.approval_id)
+              );
+              pushRecord(`Approval resolved: ${ev.decision}`, "accent");
+              break;
+            case "pairing_code":
+              setPairingCode(ev.code);
+              pushRecord(`Pairing code: ${ev.code}`, "accent");
+              break;
           }
         });
       } catch {
@@ -138,6 +213,32 @@ export default function App() {
       await invoke("set_paused", { paused: !paused });
     } catch {
       setPaused((p) => !p); // preview mode only
+    }
+  };
+
+  const decideApproval = async (approvalId: string, decision: string) => {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const ok = await invoke<boolean>("decide_approval", {
+        approvalId,
+        decision,
+      });
+      if (ok) {
+        setApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+      }
+    } catch {
+      // decision did not reach the device core; keep the slip pinned
+    }
+  };
+
+  const updateTier = async (capability: keyof TiersState, tier: TierValue) => {
+    if (!inTauri) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_tier", { capability, tier });
+      setTiers((prev) => ({ ...prev, [capability]: tier }));
+    } catch {
+      // tier change did not reach the device core; keep prior state
     }
   };
 
@@ -193,21 +294,23 @@ export default function App() {
             <div className="lcdhead">
               <span className="etch">Display 01</span>
               <span className="who">MUSE</span>
-              <span className="etch">Chat embed lands in Phase 2 · the console is live now</span>
+              <span className="etch">Real Muse chat (muse.ai embed)</span>
             </div>
-            <div className="screen">
-              <div className="turn">
-                <div className="tag">System</div>
-                <p>
-                  This display carries the Muse conversation. Until the Phase 2 embed
-                  lands, everything Muse does on this PC shows on Panel B: the job
-                  ticket, the record, and the kill switch. Nothing runs invisibly.
-                </p>
+            <div className="screen chat-screen">
+              <iframe
+                className="chat-frame"
+                src="https://muse.ai"
+                title="Muse chat"
+              />
+              <div className="chat-fallback">
+                Muse chat embeds here when muse.ai allows framing. If this panel
+                stays blank, muse.ai refused the frame — open muse.ai in your
+                browser; the link console on Panel B is fully live either way.
               </div>
             </div>
             <div className="lcdin">
               <span className="prompt">&gt;</span>
-              <span className="ph">Message Muse (Phase 2)</span>
+              <span className="ph">Messaging happens in the embedded chat above</span>
               <span className="sendkey">SEND ⏎</span>
             </div>
           </div>
@@ -237,6 +340,23 @@ export default function App() {
             <div><div className="etch">Uptime</div><div className="v">{uptime}</div></div>
             <div><div className="etch">Queue</div><div className="v">{job && !job.done ? "1 JOB" : "—"}</div></div>
           </div>
+          <div className="panel">
+            <div className="etch" style={{ marginBottom: 5 }}>Panel 02 — Devices</div>
+            <div className="device-row">
+              <div>
+                <div className="devrow-name">{deviceName}</div>
+                <div className="etch" style={{ marginTop: 3 }}>
+                  {connected ? "Connected to relay" : "No relay connection"}
+                </div>
+              </div>
+              <div className="v mono">{linkWord}</div>
+            </div>
+            {inTauri && pairingCode && (
+              <div className="etch" style={{ marginTop: 6 }}>
+                Pairing code: {pairingCode}
+              </div>
+            )}
+          </div>
           {job ? (
             <div className="ticket">
               <h4>
@@ -265,6 +385,72 @@ export default function App() {
               <div className="loglines">The next job Muse runs on this PC prints its ticket here.</div>
             </div>
           )}
+          <div className="panel">
+            <div className="etch">Panel 04 — Tiers</div>
+            {(
+              [
+                ["exec", "EXEC"],
+                ["file_read", "FILE READ"],
+                ["file_write", "FILE WRITE"],
+              ] as [keyof TiersState, string][]
+            ).map(([cap, label]) => (
+              <div className="tier-row" key={cap}>
+                <div className="tier-head">
+                  <span className="k">{label}</span>
+                  <span className="v">{tiers[cap].toUpperCase()}</span>
+                </div>
+                <div className="seg" role="group" aria-label={`${label} tier`}>
+                  {(["allow", "ask", "never"] as TierValue[]).map((t) => (
+                    <button
+                      key={t}
+                      className={tiers[cap] === t ? "active" : ""}
+                      disabled={!inTauri}
+                      onClick={() => updateTier(cap, t)}
+                    >
+                      {t.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {!inTauri && (
+              <div className="etch" style={{ marginTop: 8 }}>
+                Preview
+              </div>
+            )}
+          </div>
+          {inTauri &&
+            approvals.map((a) => (
+              <div className="slip" key={a.approval_id}>
+                <h4>
+                  AUTHORIZATION — {a.capability.toUpperCase()}
+                  <span className="tm">{a.approval_id.slice(0, 12)}</span>
+                </h4>
+                <div className="slip-detail" title={a.detail}>
+                  {a.detail.length > 140 ? `${a.detail.slice(0, 140)}…` : a.detail}
+                </div>
+                <div className="slip-actions">
+                  <button
+                    className="key-btn primary"
+                    onClick={() => decideApproval(a.approval_id, "approve_once")}
+                  >
+                    APPROVE ONCE
+                  </button>
+                  <button
+                    className="key-btn"
+                    onClick={() => decideApproval(a.approval_id, "approve_always")}
+                  >
+                    ALWAYS
+                  </button>
+                  <button
+                    className="key-btn deny"
+                    onClick={() => decideApproval(a.approval_id, "deny")}
+                  >
+                    DENY
+                  </button>
+                </div>
+              </div>
+            ))}
           <div className="record">
             <div className="etch" style={{ marginBottom: 5 }}>Record — Last Entries</div>
             {record.length === 0 && <div className="ev"><span>No entries yet</span></div>}

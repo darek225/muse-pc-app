@@ -15,6 +15,13 @@ pub enum Msg {
         token: String,
         #[serde(default)]
         device_name: Option<String>,
+        /// Device Ed25519 public key, hex (device hellos only).
+        #[serde(default)]
+        pubkey: Option<String>,
+        /// 6-digit pairing code: announced by the device, presented
+        /// once by the first client (relay burns it, DESIGN s6).
+        #[serde(default)]
+        pairing_code: Option<String>,
     },
     Welcome {
         link_id: String,
@@ -110,6 +117,68 @@ pub enum Msg {
     ApprovalResolved {
         approval_id: String,
         decision: String, // Decision snake_case, or "timeout"
+    },
+    /// Client -> device: spawn a long-lived tracked process.
+    ProcStart {
+        id: String,
+        cmd: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default = "default_timeout")]
+        timeout_s: u64,
+    },
+    ProcStarted {
+        id: String,
+        proc_id: String,
+    },
+    ProcOutput {
+        id: String,
+        proc_id: String,
+        stream: String,
+        data: String,
+    },
+    ProcDone {
+        id: String,
+        proc_id: String,
+        exit_code: Option<i32>,
+        #[serde(default)]
+        timed_out: bool,
+    },
+    ProcList {
+        id: String,
+    },
+    ProcEntries {
+        id: String,
+        entries: Vec<String>,
+    },
+    ProcKill {
+        id: String,
+        proc_id: String,
+    },
+    ProcKilled {
+        id: String,
+        proc_id: String,
+        ok: bool,
+    },
+    /// Client -> device: list configured MCP servers + their tools.
+    McpList {
+        id: String,
+    },
+    McpServers {
+        id: String,
+        servers: Vec<String>,
+        tools: Vec<String>,
+    },
+    McpCall {
+        id: String,
+        server: String,
+        tool: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    McpResult {
+        id: String,
+        result: serde_json::Value,
     },
 }
 

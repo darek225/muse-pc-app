@@ -3,17 +3,25 @@
 //! audits on-device. Used by the headless agent (dev harness) and
 //! by the Tauri app (product), which differ only in how they render
 //! DeviceEvents.
+//!
+//! Ask-tier requests create a pending approval and wait WITHOUT
+//! blocking the socket read loop: every gated request runs in its
+//! own spawned task (Phase 2 approvals, SPEC_PHASE2_APPROVALS.md).
 
 use crate::audit::AuditLog;
 use crate::exec::ExecEvent;
-use crate::protocol::Msg;
-use crate::tiers::{Capability, Tiers};
+use crate::mcp::McpHost;
+use crate::procs::ProcRegistry;
+use crate::protocol::{Decision, Msg};
+use crate::tiers::{Capability, Tier, Tiers};
 use crate::{files, LinkState};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,6 +35,19 @@ pub enum DeviceEvent {
     Refused { id: Option<String>, reason: String },
     PausedChanged { paused: bool },
     FileOp { action: String, detail: String },
+    ApprovalRequested {
+        approval_id: String,
+        request_id: String,
+        capability: String,
+        detail: String,
+    },
+    ApprovalResolved {
+        approval_id: String,
+        decision: String,
+    },
+    PairingCode {
+        code: String,
+    },
 }
 
 pub type EventSink = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
@@ -38,6 +59,36 @@ pub struct DeviceConfig {
     pub token: String,
     pub device_name: String,
     pub data_dir: PathBuf,
+    pub approval_timeout_s: u64,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            relay_url: "ws://127.0.0.1:8787".into(),
+            link_id: "dev-link".into(),
+            token: "dev-token".into(),
+            device_name: "DEV-PC".into(),
+            data_dir: PathBuf::from(".muse-pc"),
+            approval_timeout_s: 120,
+        }
+    }
+}
+
+/// A pending approval as exposed to local surfaces (Tauri).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingApproval {
+    pub approval_id: String,
+    pub request_id: String,
+    pub capability: String,
+    pub detail: String,
+}
+
+struct PendingEntry {
+    request_id: String,
+    capability: String,
+    detail: String,
+    tx: oneshot::Sender<Decision>,
 }
 
 pub struct Device {
@@ -46,6 +97,54 @@ pub struct Device {
     tiers: RwLock<Tiers>,
     audit: Arc<AuditLog>,
     events: EventSink,
+    pending: Mutex<HashMap<String, PendingEntry>>,
+    out_sender: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    pubkey: Option<String>,
+    pairing_code: String,
+    key_generated: AtomicBool,
+    key_events_audited: AtomicBool,
+    procs: Arc<ProcRegistry>,
+    mcp: Arc<McpHost>,
+}
+
+/// Device Ed25519 keypair (DESIGN s6): loaded from
+/// data_dir/device.key (hex, 32 secret bytes) or generated and
+/// persisted on first run. The secret is never logged or audited;
+/// the audit records only the pubkey fingerprint (first 16 hex
+/// chars of the pubkey). Returns (pubkey_hex, generated).
+fn load_or_create_keypair(data_dir: &std::path::Path) -> (Option<String>, bool) {
+    use ed25519_dalek::SigningKey;
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn from_hex(s: &str) -> Option<Vec<u8>> {
+        if s.len() % 2 != 0 {
+            return None;
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    }
+    let path = data_dir.join("device.key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(bytes) = from_hex(text.trim()) {
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                let sk = SigningKey::from_bytes(&arr);
+                return (Some(to_hex(&sk.verifying_key().to_bytes())), false);
+            }
+        }
+    }
+    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let _ = std::fs::write(&path, to_hex(&sk.to_bytes()));
+    (Some(to_hex(&sk.verifying_key().to_bytes())), true)
+}
+
+fn gen_pairing_code() -> String {
+    use rand::RngCore;
+    format!("{:06}", rand::rngs::OsRng.next_u32() % 1_000_000)
 }
 
 impl Device {
@@ -55,13 +154,31 @@ impl Device {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Ok(Arc::new(Self {
+        let (pubkey, generated) = load_or_create_keypair(&cfg.data_dir);
+        let pairing_code = gen_pairing_code();
+        let pairing = serde_json::json!({"code": pairing_code, "link_id": cfg.link_id});
+        let _ = std::fs::write(
+            cfg.data_dir.join("pairing.json"),
+            serde_json::to_string(&pairing).unwrap_or_default(),
+        );
+        let mcp = Arc::new(McpHost::new(&cfg.data_dir));
+        let device = Arc::new(Self {
             audit: Arc::new(AuditLog::new(&cfg.data_dir)),
             cfg,
             state: LinkState::new(),
             tiers: RwLock::new(tiers),
             events,
-        }))
+            pending: Mutex::new(HashMap::new()),
+            out_sender: Mutex::new(None),
+            pubkey,
+            pairing_code: pairing_code.clone(),
+            key_generated: AtomicBool::new(generated),
+            key_events_audited: AtomicBool::new(false),
+            procs: ProcRegistry::new(),
+            mcp,
+        });
+        (device.events)(DeviceEvent::PairingCode { code: pairing_code });
+        Ok(device)
     }
 
     pub fn device_name(&self) -> &str {
@@ -69,6 +186,12 @@ impl Device {
     }
     pub fn is_paused(&self) -> bool {
         self.state.is_paused()
+    }
+    pub fn pubkey(&self) -> Option<&str> {
+        self.pubkey.as_deref()
+    }
+    pub fn pairing_code(&self) -> &str {
+        &self.pairing_code
     }
 
     pub async fn set_paused(self: &Arc<Self>, paused: bool, actor: &str) {
@@ -80,11 +203,228 @@ impl Device {
         (self.events)(DeviceEvent::PausedChanged { paused });
     }
 
-    async fn gate(&self, cap: Capability) -> Result<(), String> {
+    // ----- tiers -----
+
+    async fn persist_tiers(&self) {
+        let text = {
+            let tiers = self.tiers.read().await;
+            serde_json::to_string(&*tiers).unwrap_or_default()
+        };
+        let _ = tokio::fs::write(self.cfg.data_dir.join("tiers.json"), text).await;
+    }
+
+    pub async fn get_tiers(&self) -> Tiers {
+        self.tiers.read().await.clone()
+    }
+
+    pub async fn set_tier(&self, cap: Capability, tier: Tier) {
+        self.tiers.write().await.set(cap, tier);
+        self.persist_tiers().await;
+    }
+
+    // ----- approvals -----
+
+    pub async fn pending_approvals(&self) -> Vec<PendingApproval> {
+        let pending = self.pending.lock().await;
+        let mut out: Vec<PendingApproval> = pending
+            .iter()
+            .map(|(approval_id, e)| PendingApproval {
+                approval_id: approval_id.clone(),
+                request_id: e.request_id.clone(),
+                capability: e.capability.clone(),
+                detail: e.detail.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
+        out
+    }
+
+    /// Resolve a pending approval. Single resolver used by both the
+    /// relay ApprovalDecision frame and local (Tauri) callers:
+    /// removes the entry, persists tiers on approve-always, audits,
+    /// emits + broadcasts ApprovalResolved, then wakes the gate.
+    pub async fn decide_approval(&self, approval_id: &str, decision: Decision) -> bool {
+        let entry = {
+            let mut pending = self.pending.lock().await;
+            pending.remove(approval_id)
+        };
+        let Some(entry) = entry else { return false };
+        if decision == Decision::ApproveAlways {
+            if let Some(cap) = Capability::from_str(&entry.capability) {
+                self.set_tier(cap, Tier::Allow).await;
+            }
+        }
+        let detail = format!(
+            "capability={} scope={} detail={}",
+            entry.capability,
+            match decision {
+                Decision::ApproveOnce => "once",
+                Decision::ApproveAlways => "always",
+                Decision::Deny => "none",
+            },
+            entry.detail
+        );
+        match decision {
+            Decision::Deny => {
+                let _ = self.audit.record("user", "approval_denied", &detail).await;
+            }
+            _ => {
+                let _ = self.audit.record("user", "approval_approved", &detail).await;
+            }
+        }
+        (self.events)(DeviceEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: decision.as_str().to_string(),
+        });
+        if let Some(out) = self.out_sender.lock().await.clone() {
+            send(
+                &out,
+                &Msg::ApprovalResolved {
+                    approval_id: approval_id.to_string(),
+                    decision: decision.as_str().to_string(),
+                },
+            );
+        }
+        let _ = entry.tx.send(decision);
+        true
+    }
+
+    /// Gate a request on pause + tiers. Ask creates a pending
+    /// approval, notifies clients/console, and waits for a decision
+    /// (or the approval timeout) without blocking the read loop:
+    /// callers always run this inside a spawned per-request task.
+    async fn gate_approval(
+        &self,
+        cap: Capability,
+        request_id: &str,
+        detail: &str,
+        out: &mpsc::UnboundedSender<String>,
+    ) -> Result<(), String> {
         if self.state.is_paused() {
             return Err("refused: link is paused on this PC (kill switch)".into());
         }
-        self.tiers.read().await.check(cap)
+        // Bind the tier in a block so the read guard drops BEFORE
+        // any approval wait: a match-scrutinee temporary would live
+        // for the whole match and deadlock approve-always, whose
+        // decide path needs the tiers write lock (set_tier).
+        let tier = { self.tiers.read().await.get(cap) };
+        match tier {
+            Tier::Allow => Ok(()),
+            Tier::Never => Err(format!(
+                "refused: {cap:?} is set to Never on this PC"
+            )),
+            Tier::Ask => {
+                let approval_id = crate::new_id("appr");
+                let (tx, rx) = oneshot::channel::<Decision>();
+                self.pending.lock().await.insert(
+                    approval_id.clone(),
+                    PendingEntry {
+                        request_id: request_id.to_string(),
+                        capability: cap.as_str().to_string(),
+                        detail: detail.to_string(),
+                        tx,
+                    },
+                );
+                let _ = self
+                    .audit
+                    .record(
+                        "device",
+                        "approval_requested",
+                        &format!("capability={} detail={}", cap.as_str(), detail),
+                    )
+                    .await;
+                (self.events)(DeviceEvent::ApprovalRequested {
+                    approval_id: approval_id.clone(),
+                    request_id: request_id.to_string(),
+                    capability: cap.as_str().to_string(),
+                    detail: detail.to_string(),
+                });
+                send(
+                    out,
+                    &Msg::ApprovalRequest {
+                        approval_id: approval_id.clone(),
+                        request_id: request_id.to_string(),
+                        capability: cap.as_str().to_string(),
+                        detail: detail.to_string(),
+                    },
+                );
+                let timeout_s = if self.cfg.approval_timeout_s == 0 {
+                    120
+                } else {
+                    self.cfg.approval_timeout_s
+                };
+                // On timeout, only the side that removes the pending
+                // entry owns the resolution: if decide_approval
+                // already removed it, a decision is in flight (its
+                // audits/persist run before the oneshot fires), so
+                // grace-wait briefly for it instead of double-auditing
+                // a timeout.
+                let mut rx = rx;
+                let outcome = match tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_s),
+                    &mut rx,
+                )
+                .await
+                {
+                    Ok(r) => Some(r),
+                    Err(_) => {
+                        let won = self
+                            .pending
+                            .lock()
+                            .await
+                            .remove(&approval_id)
+                            .is_some();
+                        if won {
+                            None
+                        } else {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                &mut rx,
+                            )
+                            .await
+                            {
+                                Ok(r) => Some(r),
+                                Err(_) => None,
+                            }
+                        }
+                    }
+                };
+                match outcome {
+                    Some(Ok(Decision::Deny)) => {
+                        Err("refused: approval denied by user".into())
+                    }
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(_)) => Err("refused: approval channel closed".into()),
+                    None => {
+                        self.pending.lock().await.remove(&approval_id);
+                        let _ = self
+                            .audit
+                            .record(
+                                "device",
+                                "approval_timeout",
+                                &format!(
+                                    "capability={} detail={}",
+                                    cap.as_str(),
+                                    detail
+                                ),
+                            )
+                            .await;
+                        (self.events)(DeviceEvent::ApprovalResolved {
+                            approval_id: approval_id.clone(),
+                            decision: "timeout".to_string(),
+                        });
+                        send(
+                            out,
+                            &Msg::ApprovalResolved {
+                                approval_id,
+                                decision: "timeout".to_string(),
+                            },
+                        );
+                        Err("refused: approval timed out".into())
+                    }
+                }
+            }
+        }
     }
 
     async fn refuse(&self, out: &mpsc::UnboundedSender<String>, id: &str, reason: String) {
@@ -104,6 +444,21 @@ impl Device {
 
     /// Connect and serve, reconnecting with backoff until stopped.
     pub async fn run(self: Arc<Self>) {
+        if !self.key_events_audited.swap(true, Ordering::SeqCst) {
+            if let Some(pk) = &self.pubkey {
+                let fp: String = pk.chars().take(16).collect();
+                let action = if self.key_generated.load(Ordering::SeqCst) {
+                    "device_key_generated"
+                } else {
+                    "device_key_loaded"
+                };
+                let _ = self.audit.record("device", action, &format!("pubkey_fp={fp}")).await;
+            }
+            let _ = self
+                .audit
+                .record("device", "pairing_code_issued", &format!("link_id={}", self.cfg.link_id))
+                .await;
+        }
         let _ = self
             .audit
             .record("device", "agent_start", &self.cfg.device_name)
@@ -127,6 +482,7 @@ impl Device {
         let (ws, _) = tokio_tungstenite::connect_async(&self.cfg.relay_url).await?;
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        *self.out_sender.lock().await = Some(out_tx.clone());
         let writer = tokio::spawn(async move {
             while let Some(text) = out_rx.recv().await {
                 if sink.send(Message::Text(text.into())).await.is_err() {
@@ -141,6 +497,8 @@ impl Device {
                 link_id: self.cfg.link_id.clone(),
                 token: self.cfg.token.clone(),
                 device_name: Some(self.cfg.device_name.clone()),
+                pubkey: self.pubkey.clone(),
+                pairing_code: Some(self.pairing_code.clone()),
             },
         );
         let _ = self
@@ -155,6 +513,7 @@ impl Device {
                 }
             }
         }
+        *self.out_sender.lock().await = None;
         writer.abort();
         Ok(())
     }
@@ -176,107 +535,366 @@ impl Device {
                     },
                 );
             }
-            Msg::Exec { id, cmd, cwd, timeout_s } => {
-                if let Err(reason) = self.gate(Capability::Exec).await {
-                    self.refuse(out, &id, reason).await;
-                    return;
-                }
-                let _ = self.audit.record("client", "exec_start", &cmd).await;
-                (self.events)(DeviceEvent::ExecStarted { id: id.clone(), cmd: cmd.clone() });
-                let out2 = out.clone();
-                let audit = self.audit.clone();
-                let events = self.events.clone();
+            Msg::ApprovalDecision {
+                approval_id,
+                decision,
+            } => {
+                self.decide_approval(&approval_id, decision).await;
+            }
+            // Gated requests run in spawned tasks so an Ask wait
+            // never blocks this read loop.
+            Msg::Exec {
+                id,
+                cmd,
+                cwd,
+                timeout_s,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
                 tokio::spawn(async move {
-                    let mut rx = crate::exec::exec_stream(cmd, cwd, timeout_s);
-                    let mut done = (None, false);
-                    while let Some(ev) = rx.recv().await {
-                        match ev {
-                            ExecEvent::Output { stream, data } => {
-                                (events)(DeviceEvent::ExecOutput {
-                                    id: id.clone(),
-                                    stream: stream.clone(),
-                                    data: data.clone(),
-                                });
-                                send(
-                                    &out2,
-                                    &Msg::ExecOutput { id: id.clone(), stream, data },
-                                );
-                            }
-                            ExecEvent::Done { exit_code, timed_out } => {
-                                done = (exit_code, timed_out);
-                            }
-                        }
-                    }
-                    let _ = audit
-                        .record(
-                            "device",
-                            "exec_done",
-                            &format!("exit={:?} timed_out={}", done.0, done.1),
-                        )
-                        .await;
-                    (events)(DeviceEvent::ExecDone {
-                        id: id.clone(),
-                        exit_code: done.0,
-                        timed_out: done.1,
-                    });
-                    send(
-                        &out2,
-                        &Msg::ExecDone { id, exit_code: done.0, timed_out: done.1 },
-                    );
+                    dev.exec_task(id, cmd, cwd, timeout_s, out).await;
                 });
             }
             Msg::FileRead { id, path } => {
-                if let Err(reason) = self.gate(Capability::FileRead).await {
-                    self.refuse(out, &id, reason).await;
-                    return;
-                }
-                match files::read_file(&path).await {
-                    Ok(content) => {
-                        let _ = self.audit.record("client", "file_read", &path).await;
-                        (self.events)(DeviceEvent::FileOp {
-                            action: "file_read".into(),
-                            detail: path.clone(),
-                        });
-                        send(out, &Msg::FileData { id, path, content });
-                    }
-                    Err(e) => {
-                        send(out, &Msg::Error { id: Some(id), message: e.to_string() })
-                    }
-                }
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.file_read_task(id, path, out).await;
+                });
             }
             Msg::FileWrite { id, path, content } => {
-                if let Err(reason) = self.gate(Capability::FileWrite).await {
-                    self.refuse(out, &id, reason).await;
-                    return;
-                }
-                match files::write_file(&self.cfg.data_dir, &path, &content).await {
-                    Ok(shadow) => {
-                        let detail = format!("{path} shadow={shadow:?}");
-                        let _ = self.audit.record("client", "file_write", &detail).await;
-                        (self.events)(DeviceEvent::FileOp {
-                            action: "file_write".into(),
-                            detail,
-                        });
-                        send(out, &Msg::FileWritten { id, path, shadow });
-                    }
-                    Err(e) => {
-                        send(out, &Msg::Error { id: Some(id), message: e.to_string() })
-                    }
-                }
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.file_write_task(id, path, content, out).await;
+                });
             }
             Msg::FileList { id, path } => {
-                if let Err(reason) = self.gate(Capability::FileRead).await {
-                    self.refuse(out, &id, reason).await;
-                    return;
-                }
-                match files::list_dir(&path).await {
-                    Ok(entries) => send(out, &Msg::FileEntries { id, path, entries }),
-                    Err(e) => {
-                        send(out, &Msg::Error { id: Some(id), message: e.to_string() })
-                    }
-                }
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.file_list_task(id, path, out).await;
+                });
+            }
+            Msg::ProcStart {
+                id,
+                cmd,
+                cwd,
+                timeout_s,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.proc_start_task(id, cmd, cwd, timeout_s, out).await;
+                });
+            }
+            Msg::ProcList { id } => {
+                let entries = self.procs.list().await;
+                send(out, &Msg::ProcEntries { id, entries });
+            }
+            Msg::ProcKill { id, proc_id } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.proc_kill_task(id, proc_id, out).await;
+                });
+            }
+            Msg::McpList { id } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.mcp_list_task(id, out).await;
+                });
+            }
+            Msg::McpCall {
+                id,
+                server,
+                tool,
+                args,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.mcp_call_task(id, server, tool, args, out).await;
+                });
             }
             _ => {}
+        }
+    }
+
+    async fn exec_task(
+        self: Arc<Self>,
+        id: String,
+        cmd: String,
+        cwd: Option<String>,
+        timeout_s: u64,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self.gate_approval(Capability::Exec, &id, &cmd, &out).await {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        let _ = self.audit.record("client", "exec_start", &cmd).await;
+        (self.events)(DeviceEvent::ExecStarted {
+            id: id.clone(),
+            cmd: cmd.clone(),
+        });
+        let mut rx = crate::exec::exec_stream(cmd, cwd, timeout_s);
+        let mut done = (None, false);
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ExecEvent::Output { stream, data } => {
+                    (self.events)(DeviceEvent::ExecOutput {
+                        id: id.clone(),
+                        stream: stream.clone(),
+                        data: data.clone(),
+                    });
+                    send(
+                        &out,
+                        &Msg::ExecOutput {
+                            id: id.clone(),
+                            stream,
+                            data,
+                        },
+                    );
+                }
+                ExecEvent::Done {
+                    exit_code,
+                    timed_out,
+                } => {
+                    done = (exit_code, timed_out);
+                }
+            }
+        }
+        let _ = self
+            .audit
+            .record(
+                "device",
+                "exec_done",
+                &format!("exit={:?} timed_out={}", done.0, done.1),
+            )
+            .await;
+        (self.events)(DeviceEvent::ExecDone {
+            id: id.clone(),
+            exit_code: done.0,
+            timed_out: done.1,
+        });
+        send(
+            &out,
+            &Msg::ExecDone {
+                id,
+                exit_code: done.0,
+                timed_out: done.1,
+            },
+        );
+    }
+
+    async fn file_read_task(
+        self: Arc<Self>,
+        id: String,
+        path: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::FileRead, &id, &path, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match files::read_file(&path).await {
+            Ok(content) => {
+                let _ = self.audit.record("client", "file_read", &path).await;
+                (self.events)(DeviceEvent::FileOp {
+                    action: "file_read".into(),
+                    detail: path.clone(),
+                });
+                send(&out, &Msg::FileData { id, path, content });
+            }
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e.to_string(),
+                },
+            ),
+        }
+    }
+
+    async fn file_write_task(
+        self: Arc<Self>,
+        id: String,
+        path: String,
+        content: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Detail is the path only: file contents never enter the
+        // approval surface or the audit log (A10, no secrets).
+        if let Err(reason) = self
+            .gate_approval(Capability::FileWrite, &id, &path, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match files::write_file(&self.cfg.data_dir, &path, &content).await {
+            Ok(shadow) => {
+                let detail = format!("{path} shadow={shadow:?}");
+                let _ = self.audit.record("client", "file_write", &detail).await;
+                (self.events)(DeviceEvent::FileOp {
+                    action: "file_write".into(),
+                    detail,
+                });
+                send(&out, &Msg::FileWritten { id, path, shadow });
+            }
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e.to_string(),
+                },
+            ),
+        }
+    }
+
+    async fn file_list_task(
+        self: Arc<Self>,
+        id: String,
+        path: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::FileRead, &id, &path, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match files::list_dir(&path).await {
+            Ok(entries) => send(&out, &Msg::FileEntries { id, path, entries }),
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e.to_string(),
+                },
+            ),
+        }
+    }
+
+    async fn proc_start_task(
+        self: Arc<Self>,
+        id: String,
+        cmd: String,
+        cwd: Option<String>,
+        timeout_s: u64,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self.gate_approval(Capability::Exec, &id, &cmd, &out).await {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        let _ = self.audit.record("client", "proc_start", &cmd).await;
+        match self
+            .procs
+            .start(id.clone(), cmd, cwd, timeout_s, out.clone())
+            .await
+        {
+            Ok(proc_id) => send(&out, &Msg::ProcStarted { id, proc_id }),
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e,
+                },
+            ),
+        }
+    }
+
+    async fn proc_kill_task(
+        self: Arc<Self>,
+        id: String,
+        proc_id: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Exec, &id, &proc_id, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        let ok = self.procs.kill(&proc_id).await;
+        let _ = self
+            .audit
+            .record("client", "proc_kill", &format!("{proc_id} ok={ok}"))
+            .await;
+        send(&out, &Msg::ProcKilled { id, proc_id, ok });
+    }
+
+    async fn mcp_list_task(self: Arc<Self>, id: String, out: mpsc::UnboundedSender<String>) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Exec, &id, "mcp_list", &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        let cfgs = self.mcp.servers();
+        let mut servers = Vec::new();
+        let mut tools = Vec::new();
+        for cfg in &cfgs {
+            servers.push(cfg.name.clone());
+            match self.mcp.list_tools(&cfg.name).await {
+                Ok(names) => {
+                    for n in names {
+                        tools.push(format!("{}:{}", cfg.name, n));
+                    }
+                }
+                Err(e) => tools.push(format!("{}:<error: {}>", cfg.name, e)),
+            }
+        }
+        send(&out, &Msg::McpServers { id, servers, tools });
+    }
+
+    async fn mcp_call_task(
+        self: Arc<Self>,
+        id: String,
+        server: String,
+        tool: String,
+        args: serde_json::Value,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        let detail = format!("mcp_call {server}:{tool}");
+        if let Err(reason) = self
+            .gate_approval(Capability::Exec, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        if self.mcp.servers().is_empty() {
+            send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: "no mcp servers configured".into(),
+                },
+            );
+            return;
+        }
+        match self.mcp.call_tool(&server, &tool, args).await {
+            Ok(result) => {
+                let _ = self.audit.record("client", "mcp_call", &detail).await;
+                send(&out, &Msg::McpResult { id, result });
+            }
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e.to_string(),
+                },
+            ),
         }
     }
 }
