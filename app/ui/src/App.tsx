@@ -81,6 +81,41 @@ export default function App() {
   const [, setTick] = useState(0);
   const jobRef = useRef<Job | null>(null);
   jobRef.current = job;
+  const chatHostRef = useRef<HTMLDivElement | null>(null);
+
+  // Keep the native chat pane glued to the center panel's rect.
+  useEffect(() => {
+    if (!inTauri || !chatHostRef.current) return;
+    const host = chatHostRef.current;
+    let raf = 0;
+    const report = async () => {
+      const r = host.getBoundingClientRect();
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("chat_set_bounds", {
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+        });
+      } catch {
+        // pane not attached; note in the panel covers it
+      }
+    };
+    const queue = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(report);
+    };
+    queue();
+    const ro = new ResizeObserver(queue);
+    ro.observe(host);
+    window.addEventListener("resize", queue);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", queue);
+      cancelAnimationFrame(raf);
+    };
+  }, [inTauri]);
 
   const pushRecord = (text: string, tone: RecordEntry["tone"] = "plain") =>
     setRecord((r) => [{ time: clock(), text, tone }, ...r].slice(0, 6));
@@ -296,17 +331,28 @@ export default function App() {
               <span className="who">MUSE</span>
               <span className="etch">Real Muse chat (muse.ai embed)</span>
             </div>
-            <div className="screen chat-screen">
-              <iframe
-                className="chat-frame"
-                src="https://muse.ai"
-                title="Muse chat"
-              />
-              <div className="chat-fallback">
-                Muse chat embeds here when muse.ai allows framing. If this panel
-                stays blank, muse.ai refused the frame — open muse.ai in your
-                browser; the link console on Panel B is fully live either way.
-              </div>
+            <div className="screen chat-screen" ref={chatHostRef}>
+              {inTauri ? (
+                <div className="chat-fallback">
+                  Muse chat runs in a native pane over this panel — your real
+                  Muse session, main chat and side chats. If this note stays
+                  visible, the pane failed to attach; the link console on
+                  Panel B is fully live either way.
+                </div>
+              ) : (
+                <>
+                  <iframe
+                    className="chat-frame"
+                    src="https://muse.ai"
+                    title="Muse chat"
+                  />
+                  <div className="chat-fallback">
+                    Browser preview only: in the app this panel is a native
+                    pane loading muse.ai directly (an iframe is refused by
+                    muse.ai's framing headers).
+                  </div>
+                </>
+              )}
             </div>
             <div className="lcdin">
               <span className="prompt">&gt;</span>

@@ -110,6 +110,39 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
 }
 
+/// The Muse chat pane: a native child WebView loading muse.ai as a
+/// top-level page inside the main window. An iframe embed is refused
+/// by muse.ai's framing headers (verified on DAREK225 2026-11-17:
+/// "muse.ai refused to connect"); a child WebView is a top-level
+/// navigation, not a frame, so it loads the real Muse surface with
+/// the user's own session: main chat and every side chat (DESIGN s13).
+struct ChatState {
+    webview: std::sync::Mutex<Option<tauri::Webview>>,
+}
+
+#[tauri::command]
+fn chat_set_bounds(
+    state: State<'_, ChatState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let guard = state.webview.lock().map_err(|e| e.to_string())?;
+    if let Some(wv) = guard.as_ref() {
+        if width < 10.0 || height < 10.0 {
+            wv.hide().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        wv.show().map_err(|e| e.to_string())?;
+        wv.set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+        wv.set_size(tauri::LogicalSize::new(width, height))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -149,6 +182,36 @@ fn main() {
                 device: device.clone(),
                 connected,
             });
+            // Chat pane: native child WebView over the console's center
+            // panel. The frontend reports the panel's rect via
+            // chat_set_bounds; the initial bounds are a placeholder it
+            // corrects on mount.
+            app.manage(ChatState {
+                webview: std::sync::Mutex::new(None),
+            });
+            if let Some(window) = app.get_window("main") {
+                let chat_url: tauri::Url = "https://muse.ai"
+                    .parse()
+                    .expect("static muse.ai URL parses");
+                match window.add_child(
+                    tauri::webview::WebviewBuilder::new(
+                        "chat",
+                        tauri::WebviewUrl::External(chat_url),
+                    ),
+                    tauri::LogicalPosition::new(330.0, 120.0),
+                    tauri::LogicalSize::new(560.0, 560.0),
+                ) {
+                    Ok(chat) => {
+                        let state = app.state::<ChatState>();
+                        if let Ok(mut guard) = state.webview.lock() {
+                            *guard = Some(chat);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("chat pane failed to attach: {e}");
+                    }
+                }
+            }
             let runner = device.clone();
             tauri::async_runtime::spawn(async move {
                 runner.run().await;
@@ -183,7 +246,8 @@ fn main() {
             pending_approvals,
             decide_approval,
             get_tiers,
-            set_tier
+            set_tier,
+            chat_set_bounds
         ])
         .run(tauri::generate_context!())
         .expect("error while running Muse PC");
