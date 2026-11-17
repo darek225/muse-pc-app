@@ -303,4 +303,32 @@ Worker + Durable Objects (TypeScript), Ably as the documented swap.
    Frontier no-Cloudflare call was about game hosting; if he extends
    it here, the relay swaps and nothing else moves.
 2. Name: working title "Muse PC".
-3. Pricing and whether it ships inside Muse or standalone: Phase 4.
+3. Pricing: Phase 4. (Ship-inside-Muse vs standalone is settled as
+   a design target by section 13; the packaging call stays Phase 4.)
+
+## 13. Seamless with Muse (Darek, 2026-11-16)
+
+Muse PC is not a separate product surface. It is Muse, extended
+onto the PC:
+
+- **Same account.** Signing into Muse PC is signing into Muse
+  (OAuth, section M9). No Muse PC account, no second password.
+- **Same conversation.** The embedded chat is the user's real Muse
+  chat (the muse.ai web surface in the WebView), so threads,
+  history, and identity are continuous across web, the Muse app,
+  and Muse PC. A conversation started on the phone continues on
+  the PC console and back.
+- **The link is a Muse capability.** The PC appears inside Muse
+  as a connected device: link state, running jobs, and the record
+  are visible from any Muse surface, and Muse reaches the PC
+  through the same link the console displays. One link, two views.
+- **Approvals anywhere.** An approval is a relay-level object, not
+  local UI state. The PC console is its home and the audit log
+  lives on the device, but a decision can be made from any
+  signed-in Muse surface (for example, approving from the phone
+  while away from the PC).
+- **Boundary, stated plainly:** everything above is buildable from
+  this side except literal integration into the shipped Muse app,
+  which is Meta's side of the fence. The build targets the
+  requirement with the real Muse sign-in and the real Muse chat;
+  it never ships a lookalike client or a parallel account system.
