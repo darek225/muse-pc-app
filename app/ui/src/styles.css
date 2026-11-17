@@ -157,6 +157,59 @@ body {
 .record .tm { font-family: "JetBrains Mono", monospace; font-size: 10.5px; color: var(--ink-dim); flex: 0 0 40px; }
 .record .err { color: var(--err); }
 .record .acc { color: var(--accent); font-weight: 600; }
+.screen.chat-screen { display: flex; flex-direction: column; padding: 0; }
+.chat-frame { flex: 1; width: 100%; min-height: 0; border: none; background: var(--lcd); }
+.chat-fallback {
+  padding: 10px 18px; font-size: 11.5px; line-height: 1.55; color: var(--lcd-dim);
+  border-top: 1px solid #2e2a20;
+}
+.rail { overflow-y: auto; }
+.panel {
+  border: 1px solid var(--line2); border-radius: 3px; background: var(--panel2);
+  padding: 11px 13px;
+}
+.device-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.device-row .v { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 13px; }
+.devrow-name { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 13px; }
+.slip {
+  background: var(--panel2); border: 1.5px solid var(--accent); border-top: 4px solid var(--accent);
+  border-radius: 3px; padding: 13px 14px;
+}
+.slip h4 {
+  font-weight: 700; font-size: 13px; letter-spacing: 0.04em;
+  display: flex; justify-content: space-between; gap: 8px;
+}
+.slip h4 .tm { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--ink-dim); font-weight: 400; }
+.slip-detail {
+  font-family: "JetBrains Mono", monospace; font-size: 11px; line-height: 1.6;
+  color: var(--ink); margin-top: 8px; word-break: break-all;
+}
+.slip-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.key-btn {
+  border: 1.5px solid var(--ink); border-radius: 2px; background: var(--panel2);
+  color: var(--ink); font-family: "JetBrains Mono", monospace; font-size: 10.5px;
+  font-weight: 700; letter-spacing: 0.08em; padding: 7px 10px; cursor: pointer;
+  box-shadow: 0 2px 0 var(--ink);
+}
+.key-btn:active { transform: translateY(1px); box-shadow: none; }
+.key-btn.primary { background: var(--accent); color: #fff; }
+.key-btn.deny { color: var(--err); border-color: var(--err); box-shadow: 0 2px 0 var(--err); }
+.tier-row { margin-top: 10px; }
+.tier-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 5px; }
+.tier-head .k {
+  color: var(--ink-dim); font-family: "JetBrains Mono", monospace; font-size: 10.5px;
+  letter-spacing: 0.08em;
+}
+.tier-head .v { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 11px; }
+.seg { display: flex; border: 1.5px solid var(--ink); border-radius: 2px; overflow: hidden; }
+.seg button {
+  flex: 1; border: none; border-right: 1px solid var(--line2); background: var(--panel2);
+  color: var(--ink-dim); font-family: "JetBrains Mono", monospace; font-size: 10px;
+  font-weight: 700; letter-spacing: 0.08em; padding: 6px 2px; cursor: pointer;
+}
+.seg button:last-child { border-right: none; }
+.seg button.active { background: var(--ink); color: var(--chassis); }
+.seg button:disabled { opacity: 0.55; cursor: default; }
 .spec {
   margin-top: auto; border: 1.5px solid var(--ink); border-radius: 3px; padding: 9px 12px;
   display: flex; justify-content: space-between; align-items: center; background: var(--panel2);
