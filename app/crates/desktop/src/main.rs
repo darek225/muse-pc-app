@@ -122,24 +122,49 @@ struct ChatState {
 
 #[tauri::command]
 fn chat_set_bounds(
+    app: tauri::AppHandle,
     state: State<'_, ChatState>,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    let guard = state.webview.lock().map_err(|e| e.to_string())?;
-    if let Some(wv) = guard.as_ref() {
-        if width < 10.0 || height < 10.0 {
-            wv.hide().map_err(|e| e.to_string())?;
+    {
+        let guard = state.webview.lock().map_err(|e| e.to_string())?;
+        if let Some(wv) = guard.as_ref() {
+            if width < 10.0 || height < 10.0 {
+                wv.hide().map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            wv.show().map_err(|e| e.to_string())?;
+            wv.set_position(tauri::LogicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            wv.set_size(tauri::LogicalSize::new(width, height))
+                .map_err(|e| e.to_string())?;
             return Ok(());
         }
-        wv.show().map_err(|e| e.to_string())?;
-        wv.set_position(tauri::LogicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        wv.set_size(tauri::LogicalSize::new(width, height))
-            .map_err(|e| e.to_string())?;
     }
+    // First bounds report: create the pane now. Creating a child
+    // WebView during setup panics on Windows (WebView2 "Invalid
+    // window handle", verified 2026-11-17); by the time the frontend
+    // reports bounds the window is fully realized.
+    if width < 10.0 || height < 10.0 {
+        return Ok(());
+    }
+    let window = app.get_window("main").ok_or("main window missing")?;
+    let chat_url = tauri::Url::parse("https://muse.ai").map_err(|e| e.to_string())?;
+    let chat = window
+        .add_child(
+            tauri::webview::WebviewBuilder::new(
+                "chat",
+                tauri::WebviewUrl::External(chat_url),
+            ),
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(width, height),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut guard = state.webview.lock().map_err(|e| e.to_string())?;
+    *guard = Some(chat);
     Ok(())
 }
 
@@ -182,37 +207,14 @@ fn main() {
                 device: device.clone(),
                 connected,
             });
-            // Chat pane: native child WebView over the console's center
-            // panel. The frontend reports the panel's rect via
-            // chat_set_bounds; the initial bounds are a placeholder it
-            // corrects on mount.
-            let chat_holder: Arc<std::sync::Mutex<Option<tauri::Webview>>> =
-                Arc::new(std::sync::Mutex::new(None));
+            // Chat pane state: the child WebView itself is created
+            // lazily on the frontend's first chat_set_bounds call
+            // (creating it in setup panics on Windows, see the
+            // command). The frontend keeps it glued to the center
+            // panel's rect.
             app.manage(ChatState {
-                webview: chat_holder.clone(),
+                webview: Arc::new(std::sync::Mutex::new(None)),
             });
-            if let Some(window) = app.get_window("main") {
-                let chat_url: tauri::Url = "https://muse.ai"
-                    .parse()
-                    .expect("static muse.ai URL parses");
-                match window.add_child(
-                    tauri::webview::WebviewBuilder::new(
-                        "chat",
-                        tauri::WebviewUrl::External(chat_url),
-                    ),
-                    tauri::LogicalPosition::new(330.0, 120.0),
-                    tauri::LogicalSize::new(560.0, 560.0),
-                ) {
-                    Ok(chat) => {
-                        if let Ok(mut guard) = chat_holder.lock() {
-                            *guard = Some(chat);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("chat pane failed to attach: {e}");
-                    }
-                }
-            }
             let runner = device.clone();
             tauri::async_runtime::spawn(async move {
                 runner.run().await;

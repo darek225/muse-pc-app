@@ -88,6 +88,8 @@ export default function App() {
     if (!inTauri || !chatHostRef.current) return;
     const host = chatHostRef.current;
     let raf = 0;
+    let retries = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const report = async () => {
       const r = host.getBoundingClientRect();
       try {
@@ -98,8 +100,14 @@ export default function App() {
           width: r.width,
           height: r.height,
         });
+        retries = 0;
       } catch {
-        // pane not attached; note in the panel covers it
+        // First creation can race window realization; retry a few
+        // times, then leave the panel note visible.
+        if (retries < 10) {
+          retries += 1;
+          retryTimer = setTimeout(report, 1000);
+        }
       }
     };
     const queue = () => {
@@ -114,6 +122,7 @@ export default function App() {
       ro.disconnect();
       window.removeEventListener("resize", queue);
       cancelAnimationFrame(raf);
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [inTauri]);
 
