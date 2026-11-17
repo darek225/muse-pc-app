@@ -50,8 +50,10 @@ struct PendingApprovalOut {
 }
 
 #[tauri::command]
-async fn pending_approvals(state: State<'_, AppState>) -> Vec<PendingApprovalOut> {
-    state
+async fn pending_approvals(
+    state: State<'_, AppState>,
+) -> Result<Vec<PendingApprovalOut>, String> {
+    Ok(state
         .device
         .pending_approvals()
         .await
@@ -62,7 +64,7 @@ async fn pending_approvals(state: State<'_, AppState>) -> Vec<PendingApprovalOut
             capability: p.capability,
             detail: p.detail,
         })
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
@@ -81,8 +83,9 @@ async fn decide_approval(
 }
 
 #[tauri::command]
-async fn get_tiers(state: State<'_, AppState>) -> serde_json::Value {
-    serde_json::to_value(state.device.get_tiers().await).unwrap_or(serde_json::Value::Null)
+async fn get_tiers(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    Ok(serde_json::to_value(state.device.get_tiers().await)
+        .unwrap_or(serde_json::Value::Null))
 }
 
 #[tauri::command]
