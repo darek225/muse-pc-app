@@ -22,6 +22,37 @@ pub enum Msg {
         /// once by the first client (relay burns it, DESIGN s6).
         #[serde(default)]
         pairing_code: Option<String>,
+        /// Client Ed25519 public key, hex (client hellos only). The
+        /// relay pins it for the link when pairing completes (TOFU
+        /// at pairing) and the device verifies signed frames
+        /// against it (Slice E frame signing).
+        #[serde(default)]
+        client_pubkey: Option<String>,
+    },
+    /// Client -> device envelope for a signed request frame: payload
+    /// is the exact JSON string of the inner Msg, sig the hex
+    /// Ed25519 signature over the payload bytes by the paired
+    /// client's key. The relay forwards/queues it like any request
+    /// but never verifies; the device does (Slice E).
+    Signed {
+        payload: String,
+        sig: String,
+    },
+    /// Relay -> device: the paired client's pinned public key
+    /// (None clears the pin). Sent when pairing completes and
+    /// re-sent on every device hello while a pin exists.
+    ClientKey {
+        #[serde(default)]
+        pubkey: Option<String>,
+    },
+    /// Relay -> device: a pairing just completed. The device
+    /// rotates its pairing code in response (new code, new
+    /// pairing.json) and announces it back with PairingCode.
+    PairingCompleted,
+    /// Device -> relay only (never forwarded to clients): the
+    /// device's current pairing code after a rotation.
+    PairingCode {
+        code: String,
     },
     Welcome {
         link_id: String,

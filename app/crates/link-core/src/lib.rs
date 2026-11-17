@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod device;
+pub mod keys;
 pub mod exec;
 pub mod files;
 pub mod mcp;

@@ -15,6 +15,12 @@
 //!   muse-link mcp-call <server> <tool> <json-args>
 //! Config via env: MUSE_RELAY_URL, MUSE_LINK_ID, MUSE_LINK_TOKEN,
 //! MUSE_PAIRING_CODE (first client connection pairs with the device).
+//! Slice E signing: an Ed25519 client keypair is loaded from
+//! $MUSE_CLIENT_KEY (default ~/.muse-pc/client.key) or generated
+//! there on first run; the secret is never printed. The pubkey
+//! rides the Hello, the relay pins it at pairing, and every
+//! request frame after the Hello is sent inside a signed envelope
+//! the device verifies against that pin.
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -41,6 +47,21 @@ async fn main() -> Result<()> {
     let link_id = env_or("MUSE_LINK_ID", "dev-link");
     let token = env_or("MUSE_LINK_TOKEN", "dev-token");
     let pairing_code = std::env::var("MUSE_PAIRING_CODE").ok();
+    // Client signing key (Slice E): load-or-create, never printed.
+    let client_key = {
+        let path = std::env::var("MUSE_CLIENT_KEY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                std::path::PathBuf::from(home)
+                    .join(".muse-pc")
+                    .join("client.key")
+            });
+        link_core::keys::load_or_create_signing_key(&path)
+    };
+    let client_pubkey = client_key
+        .as_ref()
+        .map(|k| link_core::keys::pubkey_hex(k));
     let (ws, _) = tokio_tungstenite::connect_async(&relay_url)
         .await
         .with_context(|| format!("connect relay {relay_url}"))?;
@@ -53,16 +74,32 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let send = |msg: &Msg| {
+    let send_raw = |msg: &Msg| {
         let _ = out_tx.send(serde_json::to_string(msg).unwrap());
     };
-    send(&Msg::Hello {
+    // Every post-Hello frame is a request: wrap it in a signed
+    // envelope when this client holds a key (Slice E). Without a
+    // key (key file could not be created), send plain — the device
+    // accepts plain frames only while no client key is pinned.
+    let send = |msg: &Msg| {
+        let payload = serde_json::to_string(msg).unwrap();
+        let text = match &client_key {
+            Some(key) => {
+                let sig = link_core::keys::sign_hex(key, payload.as_bytes());
+                serde_json::to_string(&Msg::Signed { payload, sig }).unwrap()
+            }
+            None => payload,
+        };
+        let _ = out_tx.send(text);
+    };
+    send_raw(&Msg::Hello {
         role: "client".into(),
         link_id: link_id.clone(),
         token,
         device_name: None,
         pubkey: None,
         pairing_code,
+        client_pubkey,
     });
     // Expect Welcome first.
     let mut welcomed = false;
