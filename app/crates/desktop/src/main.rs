@@ -117,7 +117,7 @@ fn env_or(key: &str, default: &str) -> String {
 /// navigation, not a frame, so it loads the real Muse surface with
 /// the user's own session: main chat and every side chat (DESIGN s13).
 struct ChatState {
-    webview: std::sync::Mutex<Option<tauri::Webview>>,
+    webview: Arc<std::sync::Mutex<Option<tauri::Webview>>>,
 }
 
 #[tauri::command]
@@ -186,8 +186,10 @@ fn main() {
             // panel. The frontend reports the panel's rect via
             // chat_set_bounds; the initial bounds are a placeholder it
             // corrects on mount.
+            let chat_holder: Arc<std::sync::Mutex<Option<tauri::Webview>>> =
+                Arc::new(std::sync::Mutex::new(None));
             app.manage(ChatState {
-                webview: std::sync::Mutex::new(None),
+                webview: chat_holder.clone(),
             });
             if let Some(window) = app.get_window("main") {
                 let chat_url: tauri::Url = "https://muse.ai"
@@ -202,8 +204,7 @@ fn main() {
                     tauri::LogicalSize::new(560.0, 560.0),
                 ) {
                     Ok(chat) => {
-                        let state = app.state::<ChatState>();
-                        if let Ok(mut guard) = state.webview.lock() {
+                        if let Ok(mut guard) = chat_holder.lock() {
                             *guard = Some(chat);
                         }
                     }
