@@ -1,0 +1,164 @@
+/* Signal, instrument build (UI_DESIGN.md v0.2). Light chassis,
+   dark LCD insets, etched mono labels, hardware keys. */
+:root {
+  --chassis: #e9e6df; --panel: #dfdcd3; --panel2: #f4f2ec;
+  --line: #c7c3b8; --line2: #b4b0a4;
+  --ink: #1d1c19; --ink-dim: #6e6a5f;
+  --accent: #ff5a1f; --lcd: #16140f; --lcd2: #1e1b15;
+  --lcd-text: #e8e4d8; --lcd-dim: #8f8a7a;
+  --live: #2e9e5b; --work: #d98e04; --err: #d43a2f;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body {
+  background: #26241f; font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  color: var(--ink); overflow: hidden;
+}
+.mono { font-family: "JetBrains Mono", Consolas, monospace; }
+.etch {
+  font-family: "JetBrains Mono", Consolas, monospace; font-size: 9.5px;
+  letter-spacing: 0.16em; color: var(--ink-dim); text-transform: uppercase;
+}
+.screw {
+  width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; position: relative;
+  background: radial-gradient(circle at 35% 35%, #f5f3ec, #a9a599 70%);
+  box-shadow: inset 0 0 1px rgba(0,0,0,0.5);
+}
+.screw::after {
+  content: ""; position: absolute; left: 1px; right: 1px; top: 4px; height: 1.4px;
+  background: #7c786c; transform: rotate(38deg);
+}
+.unit {
+  height: 100vh; background: var(--chassis); display: flex; flex-direction: column;
+  border: 1px solid #a9a599;
+}
+.plate {
+  height: 58px; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  border-bottom: 2px solid var(--ink); background: var(--panel); flex: 0 0 auto;
+}
+.plate img.mark { width: 34px; height: 34px; border-radius: 6px; display: block; }
+.brand { font-weight: 900; font-size: 21px; letter-spacing: 0.06em; }
+.brand small {
+  font-family: "JetBrains Mono", monospace; font-weight: 400; font-size: 9.5px;
+  letter-spacing: 0.18em; color: var(--ink-dim); display: block; margin-top: 1px;
+}
+.plate .spacer { flex: 1; }
+.plate-read { text-align: right; }
+.plate-read .big { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 15px; }
+.body { flex: 1; display: flex; min-height: 0; }
+.nav {
+  width: 196px; border-right: 1px solid var(--line2); background: var(--panel);
+  display: flex; flex-direction: column; padding: 16px 12px; gap: 6px; flex: 0 0 auto;
+}
+.navkey {
+  display: flex; align-items: center; gap: 9px; border: 1.5px solid var(--ink);
+  border-radius: 3px; background: var(--panel2); padding: 8px 10px;
+  font-size: 12.5px; font-weight: 600; box-shadow: 0 2px 0 var(--ink);
+}
+.navkey .no { font-family: "JetBrains Mono", monospace; font-size: 10px; color: var(--ink-dim); }
+.navkey.active { background: var(--ink); color: var(--chassis); box-shadow: 0 2px 0 #000; }
+.navkey.active .no { color: #b9b4a6; }
+.nav .spacer { flex: 1; }
+.togglebox { border: 1px solid var(--line2); border-radius: 3px; padding: 10px; background: var(--panel2); }
+.toggle { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+.toggle .state { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 13px; }
+.switch {
+  width: 52px; height: 26px; border: 2px solid var(--ink); border-radius: 99px;
+  position: relative; background: var(--chassis); cursor: pointer; padding: 0;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
+  border-radius: 50%; background: var(--live); border: 2px solid var(--ink);
+  transition: right 0.15s ease-out, background 0.15s;
+}
+.switch.off::after { right: 26px; background: var(--ink-dim); }
+.switch:active { transform: translateY(1px); }
+.operator { margin-top: 12px; border-top: 1px dashed var(--line2); padding-top: 10px; }
+.operator .nm { font-size: 12.5px; font-weight: 600; margin-top: 4px; }
+.center { flex: 1; display: flex; flex-direction: column; padding: 14px; min-width: 0; }
+.lcd {
+  flex: 1; background: var(--lcd); border-radius: 4px; border: 1px solid #000;
+  box-shadow: inset 0 0 0 3px #2a271e, inset 0 0 60px rgba(0,0,0,0.55);
+  display: flex; flex-direction: column; overflow: hidden; position: relative;
+}
+.lcd::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0.05;
+  background: repeating-linear-gradient(0deg, #fff 0 1px, transparent 1px 3px);
+}
+.lcdhead {
+  display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+  border-bottom: 1px solid #2e2a20;
+}
+.lcdhead .etch { color: var(--lcd-dim); }
+.lcdhead .who { font-weight: 700; letter-spacing: 0.08em; color: var(--lcd-text); font-size: 14px; }
+.screen { flex: 1; padding: 20px 22px; overflow: hidden; position: relative; }
+.turn { max-width: 600px; }
+.turn .tag {
+  font-family: "JetBrains Mono", monospace; font-size: 9.5px; letter-spacing: 0.16em;
+  color: var(--lcd-dim); margin-bottom: 6px; text-transform: uppercase;
+}
+.turn p { font-size: 13.5px; line-height: 1.6; color: var(--lcd-text); }
+.lcdin {
+  border-top: 1px solid #2e2a20; padding: 13px 18px; display: flex;
+  align-items: center; gap: 10px; position: relative;
+}
+.lcdin .prompt { font-family: "JetBrains Mono", monospace; color: var(--accent); font-weight: 700; }
+.lcdin .ph { color: var(--lcd-dim); font-size: 13.5px; flex: 1; }
+.sendkey {
+  border: 1.5px solid var(--accent); color: var(--accent);
+  font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700;
+  letter-spacing: 0.1em; padding: 7px 14px; border-radius: 2px;
+}
+.rail {
+  width: 336px; border-left: 1px solid var(--line2); background: var(--panel);
+  padding: 14px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; flex: 0 0 auto;
+}
+.railhead { display: flex; align-items: flex-start; justify-content: space-between; }
+.devname { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 16px; margin-top: 5px; }
+.meter { display: flex; gap: 3px; align-items: flex-end; height: 22px; }
+.meter i { width: 9px; display: block; border: 1px solid rgba(0,0,0,0.25); }
+.meter i:nth-child(1) { height: 7px; } .meter i:nth-child(2) { height: 10px; }
+.meter i:nth-child(3) { height: 13px; } .meter i:nth-child(4) { height: 16px; }
+.meter i:nth-child(5) { height: 19px; } .meter i:nth-child(6) { height: 22px; }
+.meter i:nth-child(7) { height: 22px; }
+.meter i.on { background: var(--live); }
+.meter i.off { background: transparent; border: 1.5px dashed var(--line2); }
+.readouts { display: flex; gap: 18px; }
+.readouts .v { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 13px; margin-top: 2px; }
+.ticket {
+  background: var(--panel2); border: 1px solid var(--line2); border-radius: 3px;
+  position: relative; padding: 13px 14px 13px 20px;
+  background-image: radial-gradient(circle 3.2px at 6px 50%, var(--panel) 98%, transparent);
+  background-size: 100% 14px; background-repeat: repeat-y;
+}
+.ticket::before {
+  content: ""; position: absolute; left: 12px; top: 0; bottom: 0;
+  border-left: 1.5px dashed var(--line2);
+}
+.ticket h4 {
+  font-weight: 700; font-size: 13.5px; letter-spacing: 0.04em;
+  display: flex; justify-content: space-between;
+}
+.ticket h4 .tm { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--ink-dim); font-weight: 400; }
+.field { display: flex; align-items: baseline; font-size: 12px; margin-top: 7px; gap: 6px; }
+.field .k { color: var(--ink-dim); font-family: "JetBrains Mono", monospace; font-size: 10.5px; letter-spacing: 0.08em; }
+.field .dots { flex: 1; border-bottom: 1.5px dotted var(--line2); transform: translateY(-3px); }
+.field .v { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 12px; }
+.loglines {
+  font-family: "JetBrains Mono", monospace; font-size: 10.8px; line-height: 1.75;
+  color: var(--ink-dim); margin-top: 10px; white-space: nowrap; overflow: hidden;
+}
+.record { border: 1px solid var(--line2); border-radius: 3px; background: var(--panel2); padding: 11px 13px; }
+.record .ev {
+  display: flex; gap: 9px; font-size: 11.8px; padding: 4.5px 0;
+  align-items: baseline; border-bottom: 1px dotted var(--line);
+}
+.record .ev:last-child { border-bottom: none; }
+.record .tm { font-family: "JetBrains Mono", monospace; font-size: 10.5px; color: var(--ink-dim); flex: 0 0 40px; }
+.record .err { color: var(--err); }
+.record .acc { color: var(--accent); font-weight: 600; }
+.spec {
+  margin-top: auto; border: 1.5px solid var(--ink); border-radius: 3px; padding: 9px 12px;
+  display: flex; justify-content: space-between; align-items: center; background: var(--panel2);
+}
+.spec .mono { font-size: 9.8px; line-height: 1.65; color: var(--ink-dim); letter-spacing: 0.05em; }

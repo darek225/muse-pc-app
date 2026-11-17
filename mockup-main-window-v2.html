@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muse PC — main window mockup v2 · Signal, instrument build</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --chassis:#E9E6DF; --panel:#DFDCD3; --panel2:#F4F2EC; --line:#C7C3B8; --line2:#B4B0A4;
+    --ink:#1D1C19; --ink-dim:#6E6A5F; --accent:#FF5A1F; --accent-ink:#FFFFFF;
+    --lcd:#16140F; --lcd2:#1E1B15; --lcd-text:#E8E4D8; --lcd-dim:#8F8A7A;
+    --live:#2E9E5B; --work:#D98E04; --err:#D43A2F;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#26241F;font-family:Inter,system-ui,sans-serif;color:var(--ink);
+       display:flex;align-items:center;justify-content:center;min-height:100vh;padding:30px}
+  .mono{font-family:"JetBrains Mono",monospace}
+  .etch{font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.16em;color:var(--ink-dim);text-transform:uppercase}
+  .screw{width:9px;height:9px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#F5F3EC,#A9A599 70%);
+         box-shadow:inset 0 0 1px rgba(0,0,0,.5);position:relative;flex:0 0 auto}
+  .screw::after{content:"";position:absolute;left:1px;right:1px;top:4px;height:1.4px;background:#7C786C;transform:rotate(38deg)}
+  /* ---------- chassis ---------- */
+  .unit{width:1220px;max-width:97vw;height:780px;max-height:94vh;background:var(--chassis);
+        border:1px solid #A9A599;border-radius:6px;display:flex;flex-direction:column;overflow:hidden;
+        box-shadow:0 30px 90px rgba(0,0,0,.65), inset 0 1px 0 #F7F5EF}
+  /* top plate */
+  .plate{height:58px;display:flex;align-items:center;gap:14px;padding:0 16px;border-bottom:2px solid var(--ink);background:var(--panel)}
+  .plate img.mark{width:34px;height:34px;border-radius:6px;display:block}
+  .brand{font-family:Archivo,sans-serif;font-weight:900;font-size:21px;letter-spacing:.06em}
+  .brand small{font-family:"JetBrains Mono",monospace;font-weight:400;font-size:9.5px;letter-spacing:.18em;color:var(--ink-dim);display:block;margin-top:1px}
+  .plate .spacer{flex:1}
+  .plate-read{text-align:right}
+  .plate-read .big{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:15px}
+  .winbtns{display:flex;gap:6px;margin-left:14px}
+  .winbtns span{width:30px;height:22px;border:1.5px solid var(--ink);border-radius:3px;display:flex;align-items:center;justify-content:center;font-size:11px;background:var(--panel2)}
+  /* body */
+  .body{flex:1;display:flex;min-height:0}
+  /* ---------- nav panel ---------- */
+  .nav{width:196px;border-right:1px solid var(--line2);background:var(--panel);display:flex;flex-direction:column;padding:16px 12px;gap:6px}
+  .nav .etch{margin:2px 2px 8px}
+  .navkey{display:flex;align-items:center;gap:9px;border:1.5px solid var(--ink);border-radius:3px;background:var(--panel2);
+          padding:8px 10px;font-size:12.5px;font-weight:600;cursor:pointer;box-shadow:0 2px 0 var(--ink)}
+  .navkey .no{font-family:"JetBrains Mono",monospace;font-size:10px;color:var(--ink-dim)}
+  .navkey.active{background:var(--ink);color:var(--chassis);box-shadow:0 2px 0 #000}
+  .navkey.active .no{color:#B9B4A6}
+  .navkey .cnt{margin-left:auto;background:var(--accent);color:#fff;font-family:"JetBrains Mono",monospace;font-size:10px;font-weight:700;padding:1px 6px;border-radius:2px}
+  .nav .spacer{flex:1}
+  .togglebox{border:1px solid var(--line2);border-radius:3px;padding:10px;background:var(--panel2)}
+  .toggle{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
+  .toggle .state{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:13px}
+  .switch{width:52px;height:26px;border:2px solid var(--ink);border-radius:99px;position:relative;background:var(--chassis)}
+  .switch::after{content:"";position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;background:var(--live);border:2px solid var(--ink)}
+  .operator{margin-top:12px;border-top:1px dashed var(--line2);padding-top:10px}
+  .operator .nm{font-size:12.5px;font-weight:600}
+  /* ---------- center LCD ---------- */
+  .center{flex:1;display:flex;flex-direction:column;padding:14px;background:var(--chassis);min-width:0}
+  .lcd{flex:1;background:var(--lcd);border-radius:4px;border:1px solid #000;box-shadow:inset 0 0 0 3px #2A271E, inset 0 0 60px rgba(0,0,0,.55);
+       display:flex;flex-direction:column;overflow:hidden;position:relative}
+  .lcd::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.05;
+       background:repeating-linear-gradient(0deg,#FFF 0 1px,transparent 1px 3px)}
+  .lcdhead{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid #2E2A20}
+  .lcdhead .etch{color:var(--lcd-dim)}
+  .lcdhead .who{font-family:Archivo,sans-serif;font-weight:700;letter-spacing:.08em;color:var(--lcd-text);font-size:14px}
+  .screen{flex:1;padding:20px 22px;overflow:hidden;display:flex;flex-direction:column;gap:20px;position:relative}
+  .turn{max-width:600px}
+  .turn .tag{font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.16em;color:var(--lcd-dim);margin-bottom:6px}
+  .turn p{font-size:13.5px;line-height:1.6;color:var(--lcd-text)}
+  .turn p .mono{font-size:12px;color:#FFD9A8}
+  .turn.user{align-self:flex-end;background:var(--lcd2);border:1px solid #35301F;border-left:3px solid var(--accent);padding:10px 14px;border-radius:2px}
+  .turn.user .tag{color:var(--accent)}
+  .lcdin{border-top:1px solid #2E2A20;padding:13px 18px;display:flex;align-items:center;gap:10px;position:relative}
+  .lcdin .prompt{font-family:"JetBrains Mono",monospace;color:var(--accent);font-weight:700}
+  .lcdin .ph{color:var(--lcd-dim);font-size:13.5px;flex:1}
+  .cursor{display:inline-block;width:8px;height:15px;background:var(--lcd-text);vertical-align:-2px}
+  .sendkey{border:1.5px solid var(--accent);color:var(--accent);font-family:"JetBrains Mono",monospace;font-size:11px;font-weight:700;
+           letter-spacing:.1em;padding:7px 14px;border-radius:2px}
+  /* ---------- console rail ---------- */
+  .rail{width:336px;border-left:1px solid var(--line2);background:var(--panel);padding:14px;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+  .railhead{display:flex;align-items:flex-start;justify-content:space-between}
+  .meter{display:flex;gap:3px;align-items:flex-end;height:22px}
+  .meter i{width:9px;background:var(--live);border:1px solid rgba(0,0,0,.25);display:block}
+  .meter i:nth-child(1){height:7px}.meter i:nth-child(2){height:10px}.meter i:nth-child(3){height:13px}
+  .meter i:nth-child(4){height:16px}.meter i:nth-child(5){height:19px}.meter i:nth-child(6){height:22px}
+  .meter i:nth-child(7){height:22px;background:transparent;border:1.5px dashed var(--line2)}
+  .readouts{display:flex;gap:16px;margin-top:8px}
+  .readouts div .v{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:13px}
+  /* job ticket */
+  .ticket{background:var(--panel2);border:1px solid var(--line2);border-radius:3px;position:relative;padding:13px 14px 13px 20px;
+          background-image:radial-gradient(circle 3.2px at 6px 50%, var(--panel) 98%, transparent);
+          background-size:100% 14px;background-repeat:repeat-y;background-position:0 0}
+  .ticket::before{content:"";position:absolute;left:12px;top:0;bottom:0;border-left:1.5px dashed var(--line2)}
+  .ticket h4{font-family:Archivo,sans-serif;font-weight:700;font-size:13.5px;letter-spacing:.04em;display:flex;justify-content:space-between}
+  .ticket h4 .tm{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--ink-dim);font-weight:400}
+  .field{display:flex;align-items:baseline;font-size:12px;margin-top:7px;gap:6px}
+  .field .k{color:var(--ink-dim);font-family:"JetBrains Mono",monospace;font-size:10.5px;letter-spacing:.08em}
+  .field .dots{flex:1;border-bottom:1.5px dotted var(--line2);transform:translateY(-3px)}
+  .field .v{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:12px}
+  .ticks{display:flex;gap:2px;margin-top:11px}
+  .ticks i{flex:1;height:9px;background:var(--work)}
+  .ticks i.off{background:transparent;border:1px solid var(--line2)}
+  .loglines{font-family:"JetBrains Mono",monospace;font-size:10.8px;line-height:1.75;color:var(--ink-dim);margin-top:10px;white-space:nowrap;overflow:hidden}
+  .loglines b{color:var(--ink);font-weight:700}
+  .hwbtn{margin-top:11px;width:100%;padding:8px;border:2px solid var(--err);color:var(--err);background:var(--panel2);
+         font-family:Archivo,sans-serif;font-weight:700;font-size:12px;letter-spacing:.12em;border-radius:3px;box-shadow:0 2px 0 var(--err);cursor:pointer}
+  /* authorization slip */
+  .slip{background:#FFFDF6;border:1px solid var(--line2);border-top:5px solid var(--accent);border-radius:2px;padding:13px 14px;position:relative;
+        box-shadow:0 8px 22px rgba(29,28,25,.18)}
+  .slip .hole{position:absolute;top:9px;right:12px;width:11px;height:11px;border-radius:50%;background:var(--panel);border:1px solid var(--line2)}
+  .slip .ask{font-size:13.5px;font-weight:600;line-height:1.45;margin-top:4px}
+  .slip .path{font-family:"JetBrains Mono",monospace;font-size:10.8px;color:var(--ink-dim);margin-top:6px;word-break:break-all}
+  .slip .row{display:flex;gap:8px;margin-top:12px}
+  .key{flex:1;text-align:center;padding:8px 0;border:2px solid var(--ink);border-radius:3px;font-family:Archivo,sans-serif;
+       font-weight:700;font-size:11.5px;letter-spacing:.1em;background:var(--panel2);box-shadow:0 2px 0 var(--ink);cursor:pointer}
+  .key.primary{background:var(--accent);border-color:#C23E0E;color:#fff;box-shadow:0 2px 0 #C23E0E}
+  .key.small{flex:0 0 auto;padding:8px 10px;box-shadow:none;border-width:1.5px;font-size:10.5px}
+  /* log / calibration record */
+  .record{border:1px solid var(--line2);border-radius:3px;background:var(--panel2);padding:11px 13px}
+  .record .ev{display:flex;gap:9px;font-size:11.8px;padding:4.5px 0;align-items:baseline;border-bottom:1px dotted var(--line)}
+  .record .ev:last-child{border-bottom:none}
+  .record .tm{font-family:"JetBrains Mono",monospace;font-size:10.5px;color:var(--ink-dim);flex:0 0 40px}
+  .record .undo{margin-left:auto;color:var(--accent);font-weight:600;font-size:11px;cursor:pointer}
+  /* spec plate */
+  .spec{margin-top:auto;border:1.5px solid var(--ink);border-radius:3px;padding:9px 12px;display:flex;justify-content:space-between;align-items:center;background:var(--panel2)}
+  .spec .mono{font-size:9.8px;line-height:1.65;color:var(--ink-dim);letter-spacing:.05em}
+  .spec .mono b{color:var(--ink)}
+  .caption{position:fixed;bottom:9px;left:0;right:0;text-align:center;color:#8A8578;font-size:12px;font-family:"JetBrains Mono",monospace;letter-spacing:.08em}
+</style>
+</head>
+<body>
+<div class="unit">
+  <!-- TOP PLATE -->
+  <div class="plate">
+    <span class="screw"></span>
+    <img class="mark" src="assets/media-generation-muse-pc-mark-0-4d5e408b-79d2-408f-b45c-98a1a2edfce7.webp" alt="Muse PC mark">
+    <div class="brand">MUSE PC<small>LINK UNIT · MODEL MPC-1 · REV A</small></div>
+    <span class="spacer"></span>
+    <div class="plate-read">
+      <div class="big">LINK: LIVE</div>
+      <div class="etch">CH 01 · WSS/443 · SIGNED</div>
+    </div>
+    <div class="winbtns"><span>–</span><span>▢</span><span>✕</span></div>
+    <span class="screw"></span>
+  </div>
+  <div class="body">
+    <!-- NAV PANEL -->
+    <div class="nav">
+      <div class="etch">Panel A — Function</div>
+      <div class="navkey active"><span class="no">01</span> CHAT</div>
+      <div class="navkey"><span class="no">02</span> DEVICES</div>
+      <div class="navkey"><span class="no">03</span> LOG</div>
+      <div class="navkey"><span class="no">04</span> TIERS <span class="cnt">ASK ×3</span></div>
+      <div class="spacer"></div>
+      <div class="togglebox">
+        <div class="etch">Master — Link Power</div>
+        <div class="toggle"><span class="state">ON</span><span class="switch"></span></div>
+      </div>
+      <div class="operator">
+        <div class="etch">Operator</div>
+        <div class="nm" style="margin-top:4px">Darek Anderson</div>
+        <div class="etch" style="margin-top:2px">Signed in with Muse</div>
+      </div>
+    </div>
+    <!-- CENTER LCD -->
+    <div class="center">
+      <div class="lcd">
+        <div class="lcdhead">
+          <span class="etch">Display 01</span>
+          <span class="who">MUSE</span>
+          <span class="etch">This PC is linked · all work shows on Panel B</span>
+        </div>
+        <div class="screen">
+          <div class="turn user">
+            <div class="tag">Operator — 18:47</div>
+            <p>Render the valley scene overnight and playtest the river crossing in the morning build.</p>
+          </div>
+          <div class="turn">
+            <div class="tag">Muse</div>
+            <p>Render is running on the RTX 4070, frames 0412–0831. Wake lock is set for this job only, so the PC stays up for it and sleeps normally after. The river-crossing scenario is queued for 07:00 against the new build, fall-through assertion on.</p>
+          </div>
+          <div class="turn">
+            <div class="tag">Muse</div>
+            <p>One item is held for authorization on Panel B: a newer Blender installer sits in <span class="mono">Downloads</span>. Installing software is set to ASK in your tiers.</p>
+          </div>
+        </div>
+        <div class="lcdin">
+          <span class="prompt">&gt;</span>
+          <span class="ph">Message Muse <span class="cursor"></span></span>
+          <span class="sendkey">SEND ⏎</span>
+        </div>
+      </div>
+    </div>
+    <!-- CONSOLE RAIL / PANEL B -->
+    <div class="rail">
+      <div class="railhead">
+        <div>
+          <div class="etch">Panel B — Link</div>
+          <div class="mono" style="font-weight:700;font-size:16px;margin-top:5px">DAREK225</div>
+          <div class="etch" style="margin-top:3px">Win 11 · RTX 4070 · AC Power</div>
+        </div>
+        <div>
+          <div class="meter"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="etch" style="text-align:right;margin-top:4px">Signal 6/7</div>
+        </div>
+      </div>
+      <div class="readouts">
+        <div><div class="etch">RTT</div><div class="v">38 MS</div></div>
+        <div><div class="etch">Uptime</div><div class="v">04:12:33</div></div>
+        <div><div class="etch">Idle Draw</div><div class="v">0.0% CPU</div></div>
+        <div><div class="etch">Queue</div><div class="v">1 JOB</div></div>
+      </div>
+      <!-- JOB TICKET -->
+      <div class="ticket">
+        <h4>JOB 014 — BLENDER RENDER <span class="tm">12:41</span></h4>
+        <div class="field"><span class="k">SCENE</span><span class="dots"></span><span class="v">VALLEY_04.BLEND</span></div>
+        <div class="field"><span class="k">FRAMES</span><span class="dots"></span><span class="v">0517 / 0831 · 62%</span></div>
+        <div class="field"><span class="k">WAKE LOCK</span><span class="dots"></span><span class="v">HELD — THIS JOB</span></div>
+        <div class="ticks"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i></div>
+        <div class="loglines">
+          FRAME <b>0517</b> CYCLES 11.2S · GPU <b>71°C</b><br>
+          FRAME <b>0518</b> CYCLES 10.8S · VRAM <b>6.1/8 GB</b>
+        </div>
+        <button class="hwbtn">■ STOP JOB</button>
+      </div>
+      <!-- AUTHORIZATION SLIP -->
+      <div class="slip">
+        <span class="hole"></span>
+        <div class="etch" style="color:var(--accent)">Authorization Required — Tier: Ask</div>
+        <div class="ask">Install Blender 4.5 from Downloads?</div>
+        <div class="path">C:\Users\darek\Downloads\blender-4.5.0-windows-x64.msi</div>
+        <div class="row">
+          <span class="key primary">AUTHORIZE</span>
+          <span class="key">DENY</span>
+          <span class="key small">ALWAYS</span>
+        </div>
+      </div>
+      <!-- RECORD -->
+      <div class="record">
+        <div class="etch" style="margin-bottom:5px">Record — Last Entries</div>
+        <div class="ev"><span class="tm">19:02</span><span>Scenario queued: river crossing</span></div>
+        <div class="ev"><span class="tm">18:58</span><span>File edited: terrain_gen.py</span><span class="undo">UNDO</span></div>
+        <div class="ev"><span class="tm">18:51</span><span>Wake lock set — Job 014</span></div>
+        <div class="ev"><span class="tm">18:47</span><span>Link established · DAREK225</span></div>
+      </div>
+      <!-- SPEC PLATE -->
+      <div class="spec">
+        <span class="screw"></span>
+        <div class="mono">MUSE PC LINK UNIT · <b>MPC-1</b><br>IN: WSS 443 · PWR: USB-C PD · MADE FOR MUSE</div>
+        <span class="screw"></span>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="caption">MUSE PC — MOCKUP V2 · SIGNAL, INSTRUMENT BUILD · REFERENCES: TEENAGE ENGINEERING / FIELD INSTRUMENT PANELS</div>
+</body>
+</html>

@@ -1,0 +1,111 @@
+//! Muse PC desktop shell (Tauri 2): runs the link-core Device
+//! runtime in-process and renders its events in the Signal console.
+//! The console's Pause toggle and the tray are the kill switch
+//! (DESIGN.md Phase 1); tiers and audit live in link-core.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use link_core::device::{Device, DeviceConfig, DeviceEvent};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager, State};
+
+struct AppState {
+    device: Arc<Device>,
+    connected: Arc<AtomicBool>,
+}
+
+#[derive(serde::Serialize)]
+struct LinkStateOut {
+    connected: bool,
+    paused: bool,
+    device_name: String,
+}
+
+#[tauri::command]
+fn link_state(state: State<AppState>) -> LinkStateOut {
+    LinkStateOut {
+        connected: state.connected.load(Ordering::SeqCst),
+        paused: state.device.is_paused(),
+        device_name: state.device.device_name().to_string(),
+    }
+}
+
+#[tauri::command]
+async fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<(), String> {
+    state.device.set_paused(paused, "user").await;
+    Ok(())
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.into())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?.join("link");
+            let device_name = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "THIS PC".into());
+            let cfg = DeviceConfig {
+                relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
+                link_id: env_or("MUSE_LINK_ID", "dev-link"),
+                token: env_or("MUSE_LINK_TOKEN", "dev-token"),
+                device_name,
+                data_dir,
+            };
+            let handle = app.handle().clone();
+            let connected = Arc::new(AtomicBool::new(false));
+            let conn_flag = connected.clone();
+            let device = Device::new(
+                cfg,
+                Arc::new(move |ev: DeviceEvent| {
+                    match &ev {
+                        DeviceEvent::Connected => conn_flag.store(true, Ordering::SeqCst),
+                        DeviceEvent::Disconnected => {
+                            conn_flag.store(false, Ordering::SeqCst)
+                        }
+                        _ => {}
+                    }
+                    let _ = handle.emit("device-event", ev);
+                }),
+            )?;
+            app.manage(AppState {
+                device: device.clone(),
+                connected,
+            });
+            let runner = device.clone();
+            tauri::async_runtime::spawn(async move {
+                runner.run().await;
+            });
+            // Tray: status + pause + quit (Phase 1 kill switch surface).
+            let toggle_item =
+                MenuItem::with_id(app, "toggle_pause", "Pause / Resume link", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Muse PC", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&toggle_item, &quit_item])?;
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().expect("window icon").clone())
+                .tooltip("Muse PC — link unit")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "quit" => app.exit(0),
+                    "toggle_pause" => {
+                        let state = app.state::<AppState>();
+                        let target = !state.device.is_paused();
+                        let device = state.device.clone();
+                        tauri::async_runtime::spawn(async move {
+                            device.set_paused(target, "user").await;
+                        });
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![link_state, set_paused])
+        .run(tauri::generate_context!())
+        .expect("error while running Muse PC");
+}

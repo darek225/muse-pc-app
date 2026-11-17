@@ -1,0 +1,9 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+link-core = { path = "../link-core" }
+tokio = { workspace = true }
+anyhow = { workspace = true }

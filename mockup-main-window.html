@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Muse PC — main window mockup (Signal design language)</title>
+<style>
+  :root{
+    --bg:#121110; --panel:#1A1917; --panel2:#211F1C; --line:#2B2925;
+    --text:#EDEDEA; --dim:#A3A099; --accent:#FF6A3D; --live:#3FB96B;
+    --working:#E8A33D; --error:#E5534B; --paused:#8A8782;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#0B0A09;font-family:Inter,"Segoe UI",system-ui,sans-serif;color:var(--text);
+       display:flex;align-items:center;justify-content:center;min-height:100vh;padding:28px}
+  .window{width:1180px;max-width:96vw;height:760px;max-height:92vh;background:var(--bg);
+          border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;
+          box-shadow:0 24px 80px rgba(0,0,0,.6)}
+  /* title bar */
+  .titlebar{height:40px;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--panel)}
+  .titlebar .dot{width:9px;height:9px;border-radius:50%;background:var(--live)}
+  .titlebar .appname{font-size:13px;font-weight:600;letter-spacing:.02em}
+  .titlebar .winstate{font-size:12px;color:var(--dim)}
+  .titlebar .spacer{flex:1}
+  .winbtns{display:flex;gap:2px;color:var(--dim);font-size:13px}
+  .winbtns span{width:38px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:6px}
+  .winbtns span:hover{background:var(--panel2);color:var(--text)}
+  /* body grid */
+  .body{flex:1;display:flex;min-height:0}
+  /* nav */
+  .nav{width:208px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;padding:14px 10px;gap:2px}
+  .navitem{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;font-size:13px;color:var(--dim);cursor:pointer}
+  .navitem.active{background:var(--panel2);color:var(--text)}
+  .navitem .ic{width:16px;text-align:center}
+  .navitem .badge{margin-left:auto;background:var(--accent);color:#141210;font-size:11px;font-weight:700;border-radius:99px;padding:1px 7px}
+  .nav .spacer{flex:1}
+  .pausebtn{display:flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--line);
+            background:var(--panel2);color:var(--text);border-radius:8px;padding:9px;font-size:13px;font-weight:600;cursor:pointer}
+  .pausebtn:hover{border-color:var(--accent);color:var(--accent)}
+  .account{display:flex;align-items:center;gap:9px;padding:10px 6px 2px}
+  .avatar{width:26px;height:26px;border-radius:50%;background:var(--accent);color:#141210;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  .account .who{font-size:12px;line-height:1.25}
+  .account .who small{display:block;color:var(--dim);font-size:11px}
+  /* chat */
+  .chat{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+  .chathead{height:48px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:0 18px}
+  .chathead .t{font-size:15px;font-weight:600}
+  .chathead .s{font-size:12px;color:var(--dim)}
+  .msgs{flex:1;overflow:hidden;padding:22px 26px;display:flex;flex-direction:column;gap:18px}
+  .msg{max-width:560px;font-size:13.5px;line-height:1.55}
+  .msg .from{font-size:11px;color:var(--dim);margin-bottom:4px;letter-spacing:.04em;text-transform:uppercase}
+  .msg.user{align-self:flex-end;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+  .msg.user .from{display:none}
+  .msg code{font-family:"JetBrains Mono",Consolas,monospace;font-size:12px;background:var(--panel2);padding:1px 5px;border-radius:4px}
+  .inputbar{border-top:1px solid var(--line);padding:14px 18px}
+  .inputbox{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:12px 14px;font-size:13.5px;color:var(--dim);display:flex;justify-content:space-between;align-items:center}
+  .sendbtn{background:var(--accent);color:#141210;font-weight:700;font-size:12.5px;border-radius:7px;padding:6px 13px}
+  /* console rail */
+  .rail{width:320px;border-left:1px solid var(--line);background:var(--panel);padding:16px 14px;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+  .pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--panel2);
+        border-radius:99px;padding:5px 12px;font-size:12px;font-weight:700;letter-spacing:.05em}
+  .pill .d{width:8px;height:8px;border-radius:50%;background:var(--live)}
+  .devname{font-size:12px;color:var(--dim);margin-top:6px;font-family:"JetBrains Mono",Consolas,monospace}
+  .card{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:13px 14px}
+  .card h4{font-size:13px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .card h4 .elapsed{font-size:11px;color:var(--dim);font-weight:400;font-family:"JetBrains Mono",monospace}
+  .bar{height:5px;background:var(--bg);border-radius:99px;margin:10px 0;overflow:hidden}
+  .bar i{display:block;height:100%;width:62%;background:var(--working);border-radius:99px}
+  .log{font-family:"JetBrains Mono",Consolas,monospace;font-size:11px;line-height:1.7;color:var(--dim);white-space:nowrap;overflow:hidden}
+  .log b{color:var(--text);font-weight:400}
+  .stopbtn{margin-top:11px;width:100%;padding:7px;border-radius:6px;border:1px solid var(--error);color:var(--error);
+           background:transparent;font-size:12.5px;font-weight:600;cursor:pointer}
+  .approval{border:1px solid var(--accent);box-shadow:0 10px 34px rgba(0,0,0,.5)}
+  .approval .ask{font-size:13px;line-height:1.5;margin-top:2px}
+  .approval .path{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--dim);margin-top:6px;word-break:break-all}
+  .approval .row{display:flex;gap:8px;margin-top:12px}
+  .btn{flex:1;padding:7px 0;border-radius:6px;font-size:12.5px;font-weight:600;text-align:center;cursor:pointer;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#141210}
+  .btn.ghost{flex:0 0 auto;padding:7px 10px;color:var(--dim)}
+  .feed h5{font-size:11px;letter-spacing:.06em;color:var(--dim);text-transform:uppercase;margin-bottom:8px}
+  .feed .ev{display:flex;gap:9px;font-size:12px;padding:5px 0;color:var(--dim);align-items:baseline}
+  .feed .ev .tm{font-family:"JetBrains Mono",monospace;font-size:11px;flex:0 0 44px}
+  .feed .ev .tx{color:var(--text)}
+  .undo{margin-left:auto;color:var(--accent);font-size:11.5px;cursor:pointer;white-space:nowrap}
+  .caption{position:fixed;bottom:10px;left:0;right:0;text-align:center;color:#6E6A64;font-size:12px}
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="dot"></span>
+    <span class="appname">Muse PC</span>
+    <span class="winstate">— link live</span>
+    <span class="spacer"></span>
+    <div class="winbtns"><span>–</span><span>▢</span><span>✕</span></div>
+  </div>
+  <div class="body">
+    <!-- NAV -->
+    <div class="nav">
+      <div class="navitem active"><span class="ic">💬</span> Chat</div>
+      <div class="navitem"><span class="ic">🖥️</span> Devices</div>
+      <div class="navitem"><span class="ic">📜</span> Audit Log</div>
+      <div class="navitem"><span class="ic">🛡️</span> Settings</div>
+      <div class="spacer"></div>
+      <button class="pausebtn">⏸&nbsp; Pause link</button>
+      <div class="account">
+        <div class="avatar">D</div>
+        <div class="who">Darek Anderson<small>Signed in with Muse</small></div>
+      </div>
+    </div>
+    <!-- CHAT -->
+    <div class="chat">
+      <div class="chathead"><span class="t">Muse</span><span class="s">· this PC is linked</span></div>
+      <div class="msgs">
+        <div class="msg user">Render the valley scene overnight and playtest the river crossing in the morning build.</div>
+        <div class="msg">
+          <div class="from">Muse</div>
+          Render is running on your RTX 4070, frames 0412-0831, wake lock on so the PC stays up for it. The river-crossing scenario is queued for 07:00 against the new build, with the fall-through assertion on.
+        </div>
+        <div class="msg">
+          <div class="from">Muse</div>
+          One thing needs you: the Blender installer in Downloads is a newer version than the one on PATH. Installing software is set to <b>Ask</b> in your tiers, so it is waiting in the console.
+        </div>
+      </div>
+      <div class="inputbar">
+        <div class="inputbox"><span>Message Muse…</span><span class="sendbtn">Send</span></div>
+      </div>
+    </div>
+    <!-- CONSOLE RAIL -->
+    <div class="rail">
+      <div>
+        <span class="pill"><span class="d"></span> LIVE</span>
+        <div class="devname">DAREK225 · RTX 4070 · AC power</div>
+      </div>
+      <div class="card">
+        <h4>Blender render — valley scene <span class="elapsed">12:41</span></h4>
+        <div class="bar"><i></i></div>
+        <div class="log">
+          frame <b>0517/0831</b> · cycles · 11.2s<br>
+          frame <b>0518/0831</b> · cycles · 10.8s<br>
+          gpu 71°C · vram 6.1/8 GB
+        </div>
+        <button class="stopbtn">Stop task</button>
+      </div>
+      <div class="card approval">
+        <h4>⚑ Needs you</h4>
+        <div class="ask">Install Blender 4.5 from Downloads?</div>
+        <div class="path">C:\Users\darek\Downloads\blender-4.5.0-windows-x64.msi</div>
+        <div class="row">
+          <span class="btn primary">Approve</span>
+          <span class="btn">Deny</span>
+          <span class="btn ghost">Always</span>
+        </div>
+      </div>
+      <div class="feed">
+        <h5>Activity</h5>
+        <div class="ev"><span class="tm">19:02</span><span class="tx">Scenario queued: river crossing</span></div>
+        <div class="ev"><span class="tm">18:58</span><span class="tx">File edited: terrain_gen.py</span><span class="undo">Undo</span></div>
+        <div class="ev"><span class="tm">18:51</span><span class="tx">Wake lock on (render task)</span></div>
+        <div class="ev"><span class="tm">18:47</span><span class="tx">Link connected · DAREK225</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="caption">Muse PC — main window mockup · Signal design language · dark reference theme</div>
+</body>
+</html>

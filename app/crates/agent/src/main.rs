@@ -1,0 +1,40 @@
+//! Headless device harness: runs the link-core Device runtime with
+//! events printed to stderr. The Tauri app runs the same runtime
+//! and renders the events in the Signal console instead.
+//! Config via env: MUSE_RELAY_URL, MUSE_LINK_ID, MUSE_LINK_TOKEN,
+//! MUSE_DEVICE_NAME, MUSE_AGENT_DATA.
+
+use anyhow::Result;
+use link_core::device::{Device, DeviceConfig, DeviceEvent};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.into())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let data_dir = PathBuf::from(env_or(
+        "MUSE_AGENT_DATA",
+        &format!(
+            "{}/.muse-pc/agent-data",
+            std::env::var("HOME").unwrap_or_else(|_| ".".into())
+        ),
+    ));
+    let cfg = DeviceConfig {
+        relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
+        link_id: env_or("MUSE_LINK_ID", "dev-link"),
+        token: env_or("MUSE_LINK_TOKEN", "dev-token"),
+        device_name: env_or("MUSE_DEVICE_NAME", "DEV-PC"),
+        data_dir,
+    };
+    let device = Device::new(
+        cfg,
+        Arc::new(|ev: DeviceEvent| {
+            eprintln!("[device] {ev:?}");
+        }),
+    )?;
+    device.run().await;
+    Ok(())
+}
