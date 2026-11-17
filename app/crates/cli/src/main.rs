@@ -6,11 +6,19 @@
 //!   muse-link list <path>          list a device directory
 //!   muse-link state                device + link state
 //!   muse-link pause | resume       kill switch
-//! Config via env: MUSE_RELAY_URL, MUSE_LINK_ID, MUSE_LINK_TOKEN.
+//!   muse-link approve [--always] <approval_id>
+//!   muse-link deny <approval_id>
+//!   muse-link proc-start <cmd...>  start a tracked long-lived proc
+//!   muse-link proc-list            list tracked procs
+//!   muse-link proc-kill <proc_id>  kill a tracked proc
+//!   muse-link mcp-list             list MCP servers + tools
+//!   muse-link mcp-call <server> <tool> <json-args>
+//! Config via env: MUSE_RELAY_URL, MUSE_LINK_ID, MUSE_LINK_TOKEN,
+//! MUSE_PAIRING_CODE (first client connection pairs with the device).
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use link_core::protocol::Msg;
+use link_core::protocol::{Decision, Msg};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -18,15 +26,21 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
 }
 
+fn print_approval(approval_id: &str, capability: &str, detail: &str) {
+    eprintln!("approval required: id={approval_id} capability={capability} detail={detail}");
+    eprintln!("(decide with: muse-link approve {approval_id} | muse-link approve --always {approval_id} | muse-link deny {approval_id})");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        anyhow::bail!("usage: muse-link <exec|read|write|list|state|pause|resume> ...");
+        anyhow::bail!("usage: muse-link <exec|read|write|list|state|pause|resume|approve|deny|proc-start|proc-list|proc-kill|mcp-list|mcp-call> ...");
     }
     let relay_url = env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787");
     let link_id = env_or("MUSE_LINK_ID", "dev-link");
     let token = env_or("MUSE_LINK_TOKEN", "dev-token");
+    let pairing_code = std::env::var("MUSE_PAIRING_CODE").ok();
     let (ws, _) = tokio_tungstenite::connect_async(&relay_url)
         .await
         .with_context(|| format!("connect relay {relay_url}"))?;
@@ -47,12 +61,13 @@ async fn main() -> Result<()> {
         link_id: link_id.clone(),
         token,
         device_name: None,
+        pubkey: None,
+        pairing_code,
     });
     // Expect Welcome first.
     let mut welcomed = false;
     let mut pending: Vec<Msg> = Vec::new();
     let mut next = stream.next();
-    // Simple receive helper via a small state machine in-line below.
     macro_rules! recv {
         () => {
             loop {
@@ -105,6 +120,9 @@ async fn main() -> Result<()> {
             });
             loop {
                 match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
                     Msg::ExecOutput { id: i, stream, data } if i == id => {
                         if stream == "stderr" {
                             eprint!("{data}");
@@ -132,6 +150,9 @@ async fn main() -> Result<()> {
             send(&Msg::FileRead { id: id.clone(), path: args[1].clone() });
             loop {
                 match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
                     Msg::FileData { id: i, content, .. } if i == id => {
                         print!("{content}");
                         break 0;
@@ -151,6 +172,9 @@ async fn main() -> Result<()> {
             send(&Msg::FileWrite { id: id.clone(), path: args[1].clone(), content });
             loop {
                 match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
                     Msg::FileWritten { id: i, path, shadow } if i == id => {
                         println!("wrote {path} (shadow: {})", shadow.as_deref().unwrap_or("none"));
                         break 0;
@@ -168,6 +192,9 @@ async fn main() -> Result<()> {
             send(&Msg::FileList { id: id.clone(), path: args[1].clone() });
             loop {
                 match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
                     Msg::FileEntries { id: i, entries, .. } if i == id => {
                         for e in entries {
                             println!("{e}");
@@ -201,10 +228,175 @@ async fn main() -> Result<()> {
         }
         "pause" | "resume" => {
             send(&Msg::SetPaused { paused: cmd == "pause" });
-            // Give the frame a moment to flush before closing.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             println!("link {}", if cmd == "pause" { "paused" } else { "resumed" });
             0
+        }
+        "approve" | "deny" => {
+            let always = args.iter().any(|a| a == "--always");
+            let approval_id = args[1..]
+                .iter()
+                .find(|a| !a.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: muse-link approve [--always] <approval_id> | muse-link deny <approval_id>"))?;
+            let decision = if cmd == "deny" {
+                Decision::Deny
+            } else if always {
+                Decision::ApproveAlways
+            } else {
+                Decision::ApproveOnce
+            };
+            send(&Msg::ApprovalDecision {
+                approval_id: approval_id.clone(),
+                decision,
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            println!("decision sent: {} for {}", decision.as_str(), approval_id);
+            0
+        }
+        "proc-start" => {
+            if args.len() < 2 {
+                anyhow::bail!("usage: muse-link proc-start <cmd...>");
+            }
+            let id = link_core::new_id("procstart");
+            send(&Msg::ProcStart {
+                id: id.clone(),
+                cmd: args[1..].join(" "),
+                cwd: None,
+                timeout_s: 300,
+            });
+            // Streams until the proc exits. Ctrl-C detaches the
+            // client; the proc keeps running on the device.
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcStarted { id: i, proc_id } if i == id => {
+                        println!("proc_id={proc_id}");
+                    }
+                    Msg::ProcOutput { id: i, stream, data, .. } if i == id => {
+                        if stream == "stderr" {
+                            eprint!("{data}");
+                        } else {
+                            print!("{data}");
+                        }
+                    }
+                    Msg::ProcDone { id: i, exit_code, timed_out, .. } if i == id => {
+                        if timed_out {
+                            eprintln!("[timed out]");
+                            break 124;
+                        }
+                        break exit_code.unwrap_or(1);
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "proc-list" => {
+            let id = link_core::new_id("proclist");
+            send(&Msg::ProcList { id: id.clone() });
+            loop {
+                match recv!() {
+                    Msg::ProcEntries { id: i, entries } if i == id => {
+                        for e in entries {
+                            println!("{e}");
+                        }
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "proc-kill" => {
+            if args.len() < 2 {
+                anyhow::bail!("usage: muse-link proc-kill <proc_id>");
+            }
+            let id = link_core::new_id("prockill");
+            send(&Msg::ProcKill { id: id.clone(), proc_id: args[1].clone() });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcKilled { id: i, proc_id, ok } if i == id => {
+                        println!("proc_kill {proc_id} ok={ok}");
+                        break if ok { 0 } else { 1 };
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "mcp-list" => {
+            let id = link_core::new_id("mcplist");
+            send(&Msg::McpList { id: id.clone() });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::McpServers { id: i, servers, tools } if i == id => {
+                        for s in servers {
+                            println!("server: {s}");
+                        }
+                        for t in tools {
+                            println!("tool: {t}");
+                        }
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "mcp-call" => {
+            if args.len() < 3 {
+                anyhow::bail!("usage: muse-link mcp-call <server> <tool> <json-args>");
+            }
+            let call_args: serde_json::Value = if args.len() >= 4 {
+                serde_json::from_str(&args[3])
+                    .with_context(|| "parse json-args".to_string())?
+            } else {
+                serde_json::json!({})
+            };
+            let id = link_core::new_id("mcpcall");
+            send(&Msg::McpCall {
+                id: id.clone(),
+                server: args[1].clone(),
+                tool: args[2].clone(),
+                args: call_args,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::McpResult { id: i, result } if i == id => {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
         }
         other => anyhow::bail!("unknown subcommand: {other}"),
     };

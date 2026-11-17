@@ -21,6 +21,12 @@ struct Room {
     device: Option<mpsc::UnboundedSender<String>>,
     clients: HashMap<u64, mpsc::UnboundedSender<String>>,
     queue: VecDeque<String>,
+    /// TOFU: first device pubkey seen for this link (DESIGN s6).
+    device_pubkey: Option<String>,
+    /// Pairing code announced by the device, burned on first use.
+    expected_pairing_code: Option<String>,
+    /// In-memory only: a relay restart resets pairing.
+    paired: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +43,12 @@ fn is_request(v: &Value) -> bool {
             | Some("file_list")
             | Some("state_get")
             | Some("set_paused")
+            | Some("approval_decision")
+            | Some("proc_start")
+            | Some("proc_list")
+            | Some("proc_kill")
+            | Some("mcp_list")
+            | Some("mcp_call")
     )
 }
 
@@ -99,16 +111,54 @@ async fn handle_conn(
         }
     });
     // Register, compute welcome, flush queue to a fresh device.
+    // Device pubkey TOFU + one-time pairing code checks (DESIGN s6)
+    // run here, before the welcome frame is sent.
+    let hello_pubkey = hello
+        .get("pubkey")
+        .and_then(|p| p.as_str())
+        .map(|s| s.to_string());
+    let hello_pairing = hello
+        .get("pairing_code")
+        .and_then(|p| p.as_str())
+        .map(|s| s.to_string());
     let mut queued: Vec<String> = Vec::new();
     let device_online;
     {
         let mut st = state.lock().await;
         let room = st.rooms.entry(link_id.clone()).or_default();
         if role == "device" {
+            if let Some(pk) = &hello_pubkey {
+                match &room.device_pubkey {
+                    None => room.device_pubkey = Some(pk.clone()),
+                    Some(stored) if stored != pk => {
+                        writer.abort();
+                        anyhow::bail!("device pubkey mismatch");
+                    }
+                    _ => {}
+                }
+            }
+            if !room.paired {
+                if let Some(code) = &hello_pairing {
+                    room.expected_pairing_code = Some(code.clone());
+                }
+            }
             room.device = Some(out_tx.clone());
             device_online = true;
             queued = room.queue.drain(..).collect();
         } else {
+            if !room.paired {
+                if let Some(expected) = room.expected_pairing_code.clone() {
+                    if hello_pairing.as_deref() == Some(expected.as_str()) {
+                        room.paired = true;
+                        room.expected_pairing_code = None; // burned
+                    } else {
+                        writer.abort();
+                        anyhow::bail!("pairing required or wrong code");
+                    }
+                }
+                // expected None: device has not announced a code yet
+                // (pre-device queueing) — accept for back-compat.
+            }
             room.clients.insert(conn_id, out_tx.clone());
             device_online = room.device.is_some();
         }
