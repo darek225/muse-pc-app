@@ -68,6 +68,41 @@ including refusals.
   clone private repos inside an SSH session (credential manager
   cannot prompt); transfer a `git archive` zip over scp instead.
 
-Next: Phase 2 — OAuth + device keys replacing the dev token, the
-Cloudflare relay, the chat embed, and approval cards wired to the
-Ask tier.
+## Verified (overnight build, 2026-11-16/17, branch agent/20261116-muse-pc-overnight)
+
+Full transcripts: OVERNIGHT_EVIDENCE.md in the repo root.
+
+- Slice A approvals: Ask-tier requests create a relay-level approval
+  and wait (per-request spawned task; the socket loop never blocks).
+  CLI prints the approval id and decides from a second connection
+  (`approve` / `approve --always` / `deny`); approve-always persists
+  tiers.json; timeout (MUSE_APPROVAL_TIMEOUT_S, default 120) refuses
+  and audits. Desktop exposes the same registry via
+  pending_approvals/decide_approval; the Signal console renders the
+  authorization slip. Suite: approve-once, deny (no side effect),
+  approve-always + unprompted second run, 5s timeout, pause-before-
+  approval, file regression — 12/12 with pairing/proc/MCP below.
+- Slice B auth: Ed25519 device keypair generated at first run
+  (data_dir/device.key, secret never logged/audited; audit carries
+  the pubkey fingerprint only), pubkey announced in Hello, relay
+  TOFU (a different key for a paired link is rejected:
+  "device pubkey mismatch"). 6-digit pairing code in
+  data_dir/pairing.json + device event; first client must present it
+  (MUSE_PAIRING_CODE), relay burns it once paired. Dev token still
+  required underneath. Frame signing: NOT DONE (stretch, see
+  evidence). Muse OAuth: NOT DONE (no public surface).
+- Slice C console: tiers panel wired (get_tiers/set_tier, persisted),
+  devices panel shows this device truthfully, center panel embeds
+  https://muse.ai in an iframe with a plain fallback note if the
+  frame is refused. UI build exit 0.
+- Slice D: proc_start/list/kill (Exec tier, streaming, kill-after
+  timeout) and a basic MCP host (mcp_servers.json, stdio JSON-RPC,
+  initialize handshake, lazy per-server processes) with CLI
+  proc-*/mcp-* subcommands; echo-server smoke test passed.
+
+Build note: the committed Cargo.lock covers the non-desktop crates
+(90 packages after the ed25519 extension). In-worktree cargo builds
+still resolve the desktop/tauri tree online, which this VM's egress
+proxy stalls intermittently; the gate build was run on identical
+sources in a desktop-excluded copy (--offline, exit 0). Windows
+compile of the desktop crate remains the merge gate.
