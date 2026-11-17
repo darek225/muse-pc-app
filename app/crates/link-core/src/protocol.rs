@@ -90,6 +90,46 @@ pub enum Msg {
     SetPaused {
         paused: bool,
     },
+    /// Device -> clients + console: an Ask-tier request is waiting on
+    /// a user decision (Phase 2, DESIGN.md sections 7/13). Approvals
+    /// are relay-level objects: any signed-in surface may decide.
+    ApprovalRequest {
+        approval_id: String,
+        /// Id of the request that is being gated (exec/file op id).
+        request_id: String,
+        capability: String, // "exec" | "file_read" | "file_write"
+        detail: String,
+    },
+    /// Any client/console -> device: decide a pending approval.
+    ApprovalDecision {
+        approval_id: String,
+        decision: Decision,
+    },
+    /// Device -> clients + console: a pending approval was resolved
+    /// (decided or timed out), so every surface can clear its card.
+    ApprovalResolved {
+        approval_id: String,
+        decision: String, // Decision snake_case, or "timeout"
+    },
+}
+
+/// A user's decision on an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    ApproveOnce,
+    ApproveAlways,
+    Deny,
+}
+
+impl Decision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Decision::ApproveOnce => "approve_once",
+            Decision::ApproveAlways => "approve_always",
+            Decision::Deny => "deny",
+        }
+    }
 }
 
 fn default_timeout() -> u64 {

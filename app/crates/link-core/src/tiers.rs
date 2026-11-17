@@ -23,6 +23,24 @@ pub enum Capability {
     FileWrite,
 }
 
+impl Capability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Capability::Exec => "exec",
+            Capability::FileRead => "file_read",
+            Capability::FileWrite => "file_write",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "exec" => Some(Capability::Exec),
+            "file_read" => Some(Capability::FileRead),
+            "file_write" => Some(Capability::FileWrite),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tiers {
     map: HashMap<Capability, Tier>,
