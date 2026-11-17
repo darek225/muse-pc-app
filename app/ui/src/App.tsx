@@ -159,7 +159,11 @@ export default function App() {
         } catch {
           // keep product defaults
         }
-        unlisten = await listen<DeviceEvent>("device-event", (e) => {
+        // Events are best-effort on top of the loaded state: a listen
+        // failure (e.g. a missing capability permission) must never
+        // flip the console back into preview mode.
+        try {
+          unlisten = await listen<DeviceEvent>("device-event", (e) => {
           const ev = e.payload;
           switch (ev.kind) {
             case "connected":
@@ -239,7 +243,10 @@ export default function App() {
               pushRecord(`Pairing code: ${ev.code}`, "accent");
               break;
           }
-        });
+          });
+        } catch {
+          // live events unavailable; loaded state and commands still work
+        }
       } catch {
         setInTauri(false); // browser preview: shell renders, no live link
       }
