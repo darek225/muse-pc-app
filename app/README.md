@@ -106,3 +106,34 @@ still resolve the desktop/tauri tree online, which this VM's egress
 proxy stalls intermittently; the gate build was run on identical
 sources in a desktop-excluded copy (--offline, exit 0). Windows
 compile of the desktop crate remains the merge gate.
+
+## Verified (signing build, 2026-11-17, branch agent/20261117-muse-pc-signing)
+
+Full transcripts: SIGNING_EVIDENCE.md in the repo root.
+
+- Slice E frame signing (DESIGN s6): muse-link loads/creates an
+  Ed25519 client keypair ($MUSE_CLIENT_KEY, default
+  ~/.muse-pc/client.key; secret never printed), announces the
+  pubkey in its Hello, and the relay pins it when pairing completes
+  (TOFU at pairing). Every post-Hello request frame (exec, files,
+  state, set_paused, approval_decision, proc, mcp) travels in a
+  `signed { payload, sig }` envelope; the device verifies against
+  the pin (delivered by the relay's `client_key` frame, re-sent on
+  every device hello before queued requests flush) and refuses
+  unsigned / bad-signature requests with a `sig_refused` audit
+  record. Pre-pin, unsigned requests behave as before. The device
+  rotates its pairing code after every completed pairing
+  (`pairing_completed` -> fresh code + pairing.json + a
+  `pairing_code` announcement the relay adopts, never forwards);
+  re-pairing with the current rotated code replaces the pin.
+- Slice F relay persistence: trust state (device pubkey pin,
+  paired flag, client key pin, pending-rotation flag) persists to
+  $RELAY_STATE (default ./relay-state.json) on every mutation and
+  loads at startup; pubkeys + flags only, never codes or secrets.
+  The queue stays in-memory.
+- Live suite: 19/19 — the overnight 12 (approvals, pause, files,
+  proc, MCP, pairing, device TOFU) updated for signing, plus
+  rotation + pin replacement, keyless-pair / keyless-refused,
+  forgery (tampered payload, wrong key), unsigned-on-keyed-
+  connection, relay-restart persistence (F1-F3), and secret-leak
+  greps (E6).
