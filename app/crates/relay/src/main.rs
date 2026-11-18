@@ -138,6 +138,8 @@ fn is_request(v: &Value) -> bool {
             | Some("proc_kill")
             | Some("mcp_list")
             | Some("mcp_call")
+            | Some("uia_snapshot")
+            | Some("screenshot")
             | Some("signed")
     )
 }
