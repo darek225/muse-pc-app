@@ -119,6 +119,10 @@ fn env_or(key: &str, default: &str) -> String {
 struct ChatState {
     webview: Arc<std::sync::Mutex<Option<tauri::Webview>>>,
     bounds_calls: Arc<std::sync::atomic::AtomicU64>,
+    /// Latest bounds reported by the frontend; the deferred creator
+    /// (scheduled on the main thread) reads these.
+    pending_bounds: Arc<std::sync::Mutex<Option<(f64, f64, f64, f64)>>>,
+    creating: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Append a line to link/chat-pane.log in the app data dir. The pane
@@ -177,34 +181,112 @@ fn chat_set_bounds(
             return Ok(());
         }
     }
-    // First bounds report: create the pane now. Creating a child
-    // WebView during setup panics on Windows (WebView2 "Invalid
-    // window handle", verified 2026-11-17); by the time the frontend
-    // reports bounds the window is fully realized.
+    // First bounds report: create the pane. Creating it inline in
+    // this command HANGS on Windows (verified 2026-11-18 on
+    // DAREK225: add_child called from the command handler never
+    // returned, no error, pane never attached). Defer creation to
+    // the main thread via run_on_main_thread and return at once;
+    // the frontend keeps reporting bounds, and the creator reads
+    // the latest from pending_bounds when it runs.
     if width < 10.0 || height < 10.0 {
         return Ok(());
     }
-    let window = app.get_window("main").ok_or("main window missing")?;
-    let scale = window.scale_factor().unwrap_or(0.0);
-    pane_log(
-        &app,
-        &format!("creating pane: x={x} y={y} w={width} h={height} scale={scale}"),
-    );
-    let chat_url = tauri::Url::parse("https://muse.ai").map_err(|e| e.to_string())?;
-    let chat = match window.add_child(
-        tauri::webview::WebviewBuilder::new("chat", tauri::WebviewUrl::External(chat_url)),
-        tauri::LogicalPosition::new(x, y),
-        tauri::LogicalSize::new(width, height),
-    ) {
-        Ok(wv) => wv,
-        Err(e) => {
-            pane_log(&app, &format!("create FAILED: {e}"));
-            return Err(e.to_string());
+    {
+        let mut pb = state.pending_bounds.lock().map_err(|e| e.to_string())?;
+        *pb = Some((x, y, width, height));
+    }
+    if state
+        .creating
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(()); // creation already scheduled
+    }
+    pane_log(&app, "scheduling pane creation on main thread");
+    let app2 = app.clone();
+    let webview_slot = state.webview.clone();
+    let pending = state.pending_bounds.clone();
+    let creating = state.creating.clone();
+    let scheduled = app.run_on_main_thread(move || {
+        let finish = |app2: &tauri::AppHandle,
+                      creating: &Arc<std::sync::atomic::AtomicBool>| {
+            creating.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = app2;
+        };
+        let bounds = {
+            let pb = pending.lock().ok();
+            pb.and_then(|g| *g)
+        };
+        let Some((x, y, w, h)) = bounds else {
+            pane_log(&app2, "creator ran with no pending bounds");
+            finish(&app2, &creating);
+            return;
+        };
+        let Some(window) = app2.get_window("main") else {
+            pane_log(&app2, "creator: main window missing");
+            finish(&app2, &creating);
+            return;
+        };
+        let scale = window.scale_factor().unwrap_or(0.0);
+        pane_log(
+            &app2,
+            &format!("creating pane on main thread: x={x} y={y} w={w} h={h} scale={scale}"),
+        );
+        let chat_url = match tauri::Url::parse("https://muse.ai") {
+            Ok(u) => u,
+            Err(e) => {
+                pane_log(&app2, &format!("chat url parse failed: {e}"));
+                finish(&app2, &creating);
+                return;
+            }
+        };
+        // Dedicated WebView2 profile dir: the pane keeps its own
+        // muse.ai session, and its environment never contends with
+        // the console webview's environment.
+        let profile_dir = app2
+            .path()
+            .app_data_dir()
+            .map(|d| d.join("webview-chat"))
+            .unwrap_or_default();
+        let app3 = app2.clone();
+        let builder = tauri::webview::WebviewBuilder::new(
+            "chat",
+            tauri::WebviewUrl::External(chat_url),
+        )
+        .data_directory(profile_dir)
+        .on_page_load(move |_wv, payload| {
+            pane_log(
+                &app3,
+                &format!(
+                    "page_load {:?} {}",
+                    payload.event(),
+                    payload.url()
+                ),
+            );
+        });
+        match window.add_child(
+            builder,
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(w, h),
+        ) {
+            Ok(wv) => {
+                pane_log(&app2, "pane created ok");
+                if let Ok(mut guard) = webview_slot.lock() {
+                    *guard = Some(wv);
+                }
+            }
+            Err(e) => {
+                pane_log(&app2, &format!("create FAILED: {e}"));
+            }
         }
-    };
-    pane_log(&app, "pane created ok");
-    let mut guard = state.webview.lock().map_err(|e| e.to_string())?;
-    *guard = Some(chat);
+        finish(&app2, &creating);
+    });
+    if let Err(e) = scheduled {
+        state
+            .creating
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        pane_log(&app, &format!("run_on_main_thread failed: {e}"));
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -255,6 +337,8 @@ fn main() {
             app.manage(ChatState {
                 webview: Arc::new(std::sync::Mutex::new(None)),
                 bounds_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                pending_bounds: Arc::new(std::sync::Mutex::new(None)),
+                creating: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
             let runner = device.clone();
             tauri::async_runtime::spawn(async move {
