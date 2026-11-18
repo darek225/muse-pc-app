@@ -7,6 +7,7 @@ pub mod device;
 pub mod keys;
 pub mod exec;
 pub mod files;
+pub mod gui;
 pub mod mcp;
 pub mod procs;
 pub mod protocol;

@@ -13,6 +13,9 @@
 //!   muse-link proc-kill <proc_id>  kill a tracked proc
 //!   muse-link mcp-list             list MCP servers + tools
 //!   muse-link mcp-call <server> <tool> <json-args>
+//!   muse-link uia [--max-nodes N]  print the device UIA tree (JSON)
+//!   muse-link shot [out.png] [--max-width N]
+//!                                  save a device screenshot PNG
 //! Config via env: MUSE_RELAY_URL, MUSE_LINK_ID, MUSE_LINK_TOKEN,
 //! MUSE_PAIRING_CODE (first client connection pairs with the device).
 //! Slice E signing: an Ed25519 client keypair is loaded from
@@ -28,6 +31,25 @@ use link_core::protocol::{Decision, Msg};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+const USAGE: &str = "\
+usage: muse-link <subcommand> ...
+  exec <cmd...>            run on the device, stream output
+  read <path>              print a device file
+  write <path> <file>      write a local file to the device
+  list <path>              list a device directory
+  state                    device + link state
+  pause | resume           kill switch
+  approve [--always] <id>  approve a pending request
+  deny <id>                deny a pending request
+  proc-start <cmd...>      start a tracked long-lived proc
+  proc-list                list tracked procs
+  proc-kill <proc_id>      kill a tracked proc
+  mcp-list                 list MCP servers + tools
+  mcp-call <server> <tool> <json-args>
+  uia [--max-nodes N]      print the device UIA tree (JSON)
+  shot [out.png] [--max-width N]
+                           save a device screenshot PNG";
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
 }
@@ -41,7 +63,11 @@ fn print_approval(approval_id: &str, capability: &str, detail: &str) {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        anyhow::bail!("usage: muse-link <exec|read|write|list|state|pause|resume|approve|deny|proc-start|proc-list|proc-kill|mcp-list|mcp-call> ...");
+        anyhow::bail!("{USAGE}");
+    }
+    if matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        println!("{USAGE}");
+        return Ok(());
     }
     let relay_url = env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787");
     let link_id = env_or("MUSE_LINK_ID", "dev-link");
@@ -426,6 +452,89 @@ async fn main() -> Result<()> {
                     Msg::McpResult { id: i, result } if i == id => {
                         println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
                         break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "uia" => {
+            let mut max_nodes: Option<u32> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--max-nodes" && i + 1 < args.len() {
+                    max_nodes = args[i + 1].parse().ok();
+                    i += 2;
+                } else {
+                    anyhow::bail!("usage: muse-link uia [--max-nodes N]");
+                }
+            }
+            let id = link_core::new_id("uia");
+            send(&Msg::UiaSnapshot {
+                id: id.clone(),
+                max_nodes,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::UiaTree { id: i, json, .. } if i == id => {
+                        println!("{json}");
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "shot" => {
+            let mut out_path = "screenshot.png".to_string();
+            let mut max_width: Option<u32> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--max-width" && i + 1 < args.len() {
+                    max_width = args[i + 1].parse().ok();
+                    i += 2;
+                } else if !args[i].starts_with("--") {
+                    out_path = args[i].clone();
+                    i += 1;
+                } else {
+                    anyhow::bail!("usage: muse-link shot [out.png] [--max-width N]");
+                }
+            }
+            let id = link_core::new_id("shot");
+            send(&Msg::Screenshot {
+                id: id.clone(),
+                max_width,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ScreenshotData { id: i, png_b64, width, height } if i == id => {
+                        match link_core::gui::base64_decode(&png_b64) {
+                            Ok(bytes) => {
+                                std::fs::write(&out_path, &bytes)
+                                    .with_context(|| format!("write {out_path}"))?;
+                                println!(
+                                    "wrote {out_path} ({width}x{height}, {} bytes)",
+                                    bytes.len()
+                                );
+                                break 0;
+                            }
+                            Err(e) => {
+                                eprintln!("error: bad screenshot payload: {e}");
+                                break 1;
+                            }
+                        }
                     }
                     Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
                         eprintln!("error: {message}");

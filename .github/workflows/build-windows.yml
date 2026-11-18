@@ -49,4 +49,5 @@ jobs:
             app/target/debug/relay.exe
             app/target/debug/agent.exe
             app/target/debug/muse-link.exe
+            app/Cargo.lock
           if-no-files-found: error

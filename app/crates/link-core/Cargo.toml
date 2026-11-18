@@ -12,3 +12,16 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
+
+# Phase 3 GUI slice: Windows-only platform deps for gui.rs (UIA +
+# GDI capture + PNG encode). Target-gated so Linux builds (agent,
+# relay, CLI, tests) never compile them.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_Accessibility",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }

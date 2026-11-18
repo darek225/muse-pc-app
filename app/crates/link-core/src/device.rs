@@ -758,6 +758,20 @@ impl Device {
                     dev.mcp_call_task(id, server, tool, args, out).await;
                 });
             }
+            Msg::UiaSnapshot { id, max_nodes } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.uia_task(id, max_nodes, out).await;
+                });
+            }
+            Msg::Screenshot { id, max_width } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.screenshot_task(id, max_width, out).await;
+                });
+            }
             _ => {}
         }
     }
@@ -1037,6 +1051,116 @@ impl Device {
             ),
         }
     }
+
+    async fn uia_task(
+        self: Arc<Self>,
+        id: String,
+        max_nodes: Option<u32>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, "uia_snapshot", &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::gui::uia_snapshot(max_nodes).await {
+            Ok(outcome) => {
+                // Audit records counts only, never tree content
+                // (SPEC_PHASE3_GUI.md, criterion P4).
+                let _ = self
+                    .audit
+                    .record(
+                        "client",
+                        "uia_snapshot",
+                        &format!(
+                            "nodes={} truncated={}",
+                            outcome.node_count, outcome.truncated
+                        ),
+                    )
+                    .await;
+                send(
+                    &out,
+                    &Msg::UiaTree {
+                        id,
+                        json: outcome.json,
+                        node_count: outcome.node_count,
+                        truncated: outcome.truncated,
+                    },
+                );
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=uia_snapshot msg={e}"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::Error {
+                        id: Some(id),
+                        message: e,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn screenshot_task(
+        self: Arc<Self>,
+        id: String,
+        max_width: Option<u32>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, "screenshot", &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::gui::screenshot(max_width).await {
+            Ok(outcome) => {
+                // Audit records dimensions + byte size only, never
+                // image data (SPEC_PHASE3_GUI.md, criterion P4).
+                let _ = self
+                    .audit
+                    .record(
+                        "client",
+                        "screenshot",
+                        &format!(
+                            "width={} height={} bytes={}",
+                            outcome.width,
+                            outcome.height,
+                            outcome.png.len()
+                        ),
+                    )
+                    .await;
+                send(
+                    &out,
+                    &Msg::ScreenshotData {
+                        id,
+                        png_b64: crate::gui::base64_encode(&outcome.png),
+                        width: outcome.width,
+                        height: outcome.height,
+                    },
+                );
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=screenshot msg={e}"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::Error {
+                        id: Some(id),
+                        message: e,
+                    },
+                );
+            }
+        }
+    }
 }
 
 fn send(out: &mpsc::UnboundedSender<String>, msg: &Msg) {
@@ -1063,6 +1187,8 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::ProcKill { .. }
             | Msg::McpList { .. }
             | Msg::McpCall { .. }
+            | Msg::UiaSnapshot { .. }
+            | Msg::Screenshot { .. }
     )
 }
 
@@ -1077,7 +1203,9 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::ProcList { id }
         | Msg::ProcKill { id, .. }
         | Msg::McpList { id }
-        | Msg::McpCall { id, .. } => Some(id),
+        | Msg::McpCall { id, .. }
+        | Msg::UiaSnapshot { id, .. }
+        | Msg::Screenshot { id, .. } => Some(id),
         _ => None,
     }
 }
@@ -1116,6 +1244,10 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::McpServers { .. } => "mcp_servers",
         Msg::McpCall { .. } => "mcp_call",
         Msg::McpResult { .. } => "mcp_result",
+        Msg::UiaSnapshot { .. } => "uia_snapshot",
+        Msg::UiaTree { .. } => "uia_tree",
+        Msg::Screenshot { .. } => "screenshot",
+        Msg::ScreenshotData { .. } => "screenshot_data",
         Msg::Signed { .. } => "signed",
         Msg::ClientKey { .. } => "client_key",
         Msg::PairingCompleted => "pairing_completed",

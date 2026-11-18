@@ -21,6 +21,7 @@ pub enum Capability {
     Exec,
     FileRead,
     FileWrite,
+    Gui,
 }
 
 impl Capability {
@@ -29,6 +30,7 @@ impl Capability {
             Capability::Exec => "exec",
             Capability::FileRead => "file_read",
             Capability::FileWrite => "file_write",
+            Capability::Gui => "gui",
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
@@ -36,6 +38,7 @@ impl Capability {
             "exec" => Some(Capability::Exec),
             "file_read" => Some(Capability::FileRead),
             "file_write" => Some(Capability::FileWrite),
+            "gui" => Some(Capability::Gui),
             _ => None,
         }
     }
@@ -54,6 +57,7 @@ impl Default for Tiers {
         map.insert(Capability::FileRead, Tier::Allow);
         map.insert(Capability::Exec, Tier::Ask);
         map.insert(Capability::FileWrite, Tier::Ask);
+        map.insert(Capability::Gui, Tier::Ask);
         Self { map }
     }
 }

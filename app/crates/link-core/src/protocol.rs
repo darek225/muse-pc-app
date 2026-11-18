@@ -135,7 +135,7 @@ pub enum Msg {
         approval_id: String,
         /// Id of the request that is being gated (exec/file op id).
         request_id: String,
-        capability: String, // "exec" | "file_read" | "file_write"
+        capability: String, // "exec" | "file_read" | "file_write" | "gui"
         detail: String,
     },
     /// Any client/console -> device: decide a pending approval.
@@ -210,6 +210,38 @@ pub enum Msg {
     McpResult {
         id: String,
         result: serde_json::Value,
+    },
+    /// Client -> device: UI Automation snapshot of the foreground
+    /// window (desktop root fallback), Phase 3 GUI slice. Gated on
+    /// the `gui` tier like every other capability.
+    UiaSnapshot {
+        id: String,
+        #[serde(default)]
+        max_nodes: Option<u32>,
+    },
+    /// Device -> client: the UIA element tree as a JSON string
+    /// (node shape documented in gui.rs), with the walk's node
+    /// count and whether the node cap truncated it.
+    UiaTree {
+        id: String,
+        json: String,
+        node_count: u32,
+        truncated: bool,
+    },
+    /// Client -> device: screenshot of the full virtual desktop,
+    /// downscaled to at most max_width pixels wide.
+    Screenshot {
+        id: String,
+        #[serde(default)]
+        max_width: Option<u32>,
+    },
+    /// Device -> client: PNG screenshot, base64-encoded, with the
+    /// encoded image's dimensions (after downscale).
+    ScreenshotData {
+        id: String,
+        png_b64: String,
+        width: u32,
+        height: u32,
     },
 }
 
