@@ -23,6 +23,18 @@ pub fn pubkey_hex(key: &SigningKey) -> String {
     to_hex(&key.verifying_key().to_bytes())
 }
 
+/// Derive the default link_id from a device pubkey (hex string):
+/// `link-<first 16 hex of SHA-256(raw pubkey bytes)>`. When the
+/// input is not valid hex, the string's own bytes are hashed.
+pub fn derive_link_id(pubkey_hex_str: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = from_hex(pubkey_hex_str).unwrap_or_else(|| pubkey_hex_str.as_bytes().to_vec());
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest_hex = to_hex(&hasher.finalize());
+    format!("link-{}", &digest_hex[..16])
+}
+
 /// Load the keypair at `path` (hex secret), generating and
 /// persisting a fresh one when the file is absent or unreadable.
 /// Returns None only when a new key cannot be persisted.

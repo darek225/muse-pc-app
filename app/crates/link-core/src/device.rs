@@ -154,13 +154,18 @@ fn gen_pairing_code() -> String {
 }
 
 impl Device {
-    pub fn new(cfg: DeviceConfig, events: EventSink) -> Result<Arc<Self>> {
+    pub fn new(mut cfg: DeviceConfig, events: EventSink) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let tiers = std::fs::read_to_string(cfg.data_dir.join("tiers.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let (pubkey, generated) = load_or_create_keypair(&cfg.data_dir);
+        if cfg.link_id.is_empty() {
+            if let Some(pk) = &pubkey {
+                cfg.link_id = crate::keys::derive_link_id(pk);
+            }
+        }
         let pairing_code = gen_pairing_code();
         let pairing = serde_json::json!({"code": pairing_code, "link_id": cfg.link_id});
         let _ = std::fs::write(
@@ -190,6 +195,9 @@ impl Device {
 
     pub fn device_name(&self) -> &str {
         &self.cfg.device_name
+    }
+    pub fn link_id(&self) -> &str {
+        &self.cfg.link_id
     }
     pub fn is_paused(&self) -> bool {
         self.state.is_paused()
@@ -516,7 +524,14 @@ impl Device {
     }
 
     async fn serve_once(self: &Arc<Self>) -> Result<()> {
-        let (ws, _) = tokio_tungstenite::connect_async(&self.cfg.relay_url).await?;
+        let relay_url = if self.cfg.link_id.is_empty() || self.cfg.relay_url.contains("link=") {
+            self.cfg.relay_url.clone()
+        } else if self.cfg.relay_url.contains('?') {
+            format!("{}&link={}", self.cfg.relay_url, self.cfg.link_id)
+        } else {
+            format!("{}?link={}", self.cfg.relay_url, self.cfg.link_id)
+        };
+        let (ws, _) = tokio_tungstenite::connect_async(&relay_url).await?;
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         *self.out_sender.lock().await = Some(out_tx.clone());

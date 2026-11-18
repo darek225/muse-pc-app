@@ -88,7 +88,14 @@ async fn main() -> Result<()> {
     let client_pubkey = client_key
         .as_ref()
         .map(|k| link_core::keys::pubkey_hex(k));
-    let (ws, _) = tokio_tungstenite::connect_async(&relay_url)
+    let connect_url = if link_id.is_empty() || relay_url.contains("link=") {
+        relay_url.clone()
+    } else if relay_url.contains('?') {
+        format!("{relay_url}&link={link_id}")
+    } else {
+        format!("{relay_url}?link={link_id}")
+    };
+    let (ws, _) = tokio_tungstenite::connect_async(&connect_url)
         .await
         .with_context(|| format!("connect relay {relay_url}"))?;
     let (mut sink, mut stream) = ws.split();
