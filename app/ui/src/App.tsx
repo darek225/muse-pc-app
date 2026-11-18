@@ -78,6 +78,7 @@ export default function App() {
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [record, setRecord] = useState<RecordEntry[]>([]);
   const [uptimeBase, setUptimeBase] = useState<number | null>(null);
+  const [view, setView] = useState<"chat" | "devices" | "log" | "tiers">("chat");
   const [, setTick] = useState(0);
   const jobRef = useRef<Job | null>(null);
   jobRef.current = job;
@@ -91,6 +92,7 @@ export default function App() {
     let retries = 0;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const report = async () => {
+      if (view !== "chat") return; // pane hidden while another view shows
       const r = host.getBoundingClientRect();
       try {
         const { invoke } = await import("@tauri-apps/api/core");
@@ -124,7 +126,20 @@ export default function App() {
       cancelAnimationFrame(raf);
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [inTauri]);
+  }, [inTauri, view]);
+
+  // Hide the native chat pane while a non-chat view is on Display 01.
+  useEffect(() => {
+    if (!inTauri || view === "chat") return;
+    (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("chat_set_bounds", { x: 0, y: 0, width: 0, height: 0 });
+      } catch {
+        /* desktop only */
+      }
+    })();
+  }, [inTauri, view]);
 
   const pushRecord = (text: string, tone: RecordEntry["tone"] = "plain") =>
     setRecord((r) => [{ time: clock(), text, tone }, ...r].slice(0, 6));
@@ -319,10 +334,10 @@ export default function App() {
       <div className="body">
         <div className="nav">
           <div className="etch">Panel A — Function</div>
-          <div className="navkey active"><span className="no">01</span> CHAT</div>
-          <div className="navkey"><span className="no">02</span> DEVICES</div>
-          <div className="navkey"><span className="no">03</span> LOG</div>
-          <div className="navkey"><span className="no">04</span> TIERS</div>
+          <button className={`navkey${view === "chat" ? " active" : ""}`} onClick={() => setView("chat")}><span className="no">01</span> CHAT</button>
+          <button className={`navkey${view === "devices" ? " active" : ""}`} onClick={() => setView("devices")}><span className="no">02</span> DEVICES</button>
+          <button className={`navkey${view === "log" ? " active" : ""}`} onClick={() => setView("log")}><span className="no">03</span> LOG</button>
+          <button className={`navkey${view === "tiers" ? " active" : ""}`} onClick={() => setView("tiers")}><span className="no">04</span> TIERS</button>
           <div className="spacer" />
           <div className="togglebox">
             <div className="etch">Master — Link Power</div>
@@ -344,35 +359,103 @@ export default function App() {
           <div className="lcd">
             <div className="lcdhead">
               <span className="etch">Display 01</span>
-              <span className="who">MUSE</span>
-              <span className="etch">Real Muse chat (muse.ai embed)</span>
+              <span className="who">{view.toUpperCase()}</span>
+              <span className="etch">
+                {view === "chat"
+                  ? "Real Muse chat (muse.ai embed)"
+                  : view === "devices"
+                    ? "This device and its link"
+                    : view === "log"
+                      ? "Record — latest entries"
+                      : "Capability tiers"}
+              </span>
             </div>
-            <div className="screen chat-screen" ref={chatHostRef}>
-              {inTauri ? (
-                <div className="chat-fallback">
-                  Muse chat runs in a native pane over this panel — your real
-                  Muse session, main chat and side chats. If this note stays
-                  visible, the pane failed to attach; the link console on
-                  Panel B is fully live either way.
+            <div className={`screen${view === "chat" ? " chat-screen" : ""}`} ref={chatHostRef}>
+              {view === "chat" ? (
+                inTauri ? (
+                  <div className="chat-fallback">
+                    Muse chat runs in a native pane over this panel — your real
+                    Muse session, main chat and side chats. If this note stays
+                    visible, the pane failed to attach; the link console on
+                    Panel B is fully live either way.
+                  </div>
+                ) : (
+                  <>
+                    <iframe
+                      className="chat-frame"
+                      src="https://muse.ai"
+                      title="Muse chat"
+                    />
+                    <div className="chat-fallback">
+                      Browser preview only: in the app this panel is a native
+                      pane loading muse.ai directly (an iframe is refused by
+                      muse.ai's framing headers).
+                    </div>
+                  </>
+                )
+              ) : view === "devices" ? (
+                <div className="viewpad">
+                  <div className="vrow"><span>DEVICE</span><span>{deviceName}</span></div>
+                  <div className="vrow"><span>LINK</span><span>{linkWord}</span></div>
+                  <div className="vrow"><span>RELAY</span><span>{connected ? "CONNECTED" : "NO CONNECTION"}</span></div>
+                  <div className="vrow"><span>UPTIME</span><span>{uptime}</span></div>
+                  {inTauri && pairingCode && (
+                    <div className="vrow"><span>PAIRING CODE</span><span>{pairingCode}</span></div>
+                  )}
+                  <div className="vnote">
+                    Jobs and authorization slips for this device print on
+                    Panel B as they happen.
+                  </div>
+                </div>
+              ) : view === "log" ? (
+                <div className="viewpad">
+                  {record.length === 0 ? (
+                    <div className="vnote">No entries yet. Link events, jobs, and approvals print here.</div>
+                  ) : (
+                    record.map((e, i) => (
+                      <div className="vrow" key={i}><span>{e.time}</span><span>{e.text}</span></div>
+                    ))
+                  )}
                 </div>
               ) : (
-                <>
-                  <iframe
-                    className="chat-frame"
-                    src="https://muse.ai"
-                    title="Muse chat"
-                  />
-                  <div className="chat-fallback">
-                    Browser preview only: in the app this panel is a native
-                    pane loading muse.ai directly (an iframe is refused by
-                    muse.ai's framing headers).
+                <div className="viewpad">
+                  {(
+                    [
+                      ["exec", "EXEC"],
+                      ["file_read", "FILE READ"],
+                      ["file_write", "FILE WRITE"],
+                    ] as [keyof TiersState, string][]
+                  ).map(([cap, label]) => (
+                    <div className="vrow" key={cap}>
+                      <span>{label} — {tiers[cap].toUpperCase()}</span>
+                      <span className="seg lcd-seg" role="group" aria-label={`${label} tier`}>
+                        {(["allow", "ask", "never"] as TierValue[]).map((t) => (
+                          <button
+                            key={t}
+                            className={tiers[cap] === t ? "active" : ""}
+                            disabled={!inTauri}
+                            onClick={() => updateTier(cap, t)}
+                          >
+                            {t.toUpperCase()}
+                          </button>
+                        ))}
+                      </span>
+                    </div>
+                  ))}
+                  <div className="vnote">
+                    ASK holds each request for your approval. Changes save
+                    on this device immediately.
                   </div>
-                </>
+                </div>
               )}
             </div>
             <div className="lcdin">
               <span className="prompt">&gt;</span>
-              <span className="ph">Messaging happens in the embedded chat above</span>
+              <span className="ph">
+                {view === "chat"
+                  ? "Messaging happens in the embedded chat above"
+                  : "Panel A selects what Display 01 shows"}
+              </span>
               <span className="sendkey">SEND ⏎</span>
             </div>
           </div>

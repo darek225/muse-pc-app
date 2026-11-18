@@ -54,7 +54,23 @@ body {
   display: flex; align-items: center; gap: 9px; border: 1.5px solid var(--ink);
   border-radius: 3px; background: var(--panel2); padding: 8px 10px;
   font-size: 12.5px; font-weight: 600; box-shadow: 0 2px 0 var(--ink);
+  font-family: inherit; color: inherit; width: 100%; text-align: left;
+  cursor: pointer;
 }
+.navkey:active { transform: translateY(1px); box-shadow: 0 1px 0 var(--ink); }
+.viewpad {
+  padding: 20px 22px; color: #ded8c4; display: flex; flex-direction: column;
+  gap: 10px; font-family: "JetBrains Mono", monospace; font-size: 12px;
+  overflow-y: auto; height: 100%;
+}
+.viewpad .vrow {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 12px; border-bottom: 1px dashed #3a372c; padding-bottom: 8px;
+}
+.viewpad .vnote { color: #9a947f; line-height: 1.5; }
+.lcd-seg { border-color: #4a4636 !important; }
+.lcd-seg button { color: #ded8c4 !important; border-right-color: #4a4636 !important; background: transparent; }
+.lcd-seg button.active { background: #ded8c4 !important; color: #17150f !important; }
 .navkey .no { font-family: "JetBrains Mono", monospace; font-size: 10px; color: var(--ink-dim); }
 .navkey.active { background: var(--ink); color: var(--chassis); box-shadow: 0 2px 0 #000; }
 .navkey.active .no { color: #b9b4a6; }
