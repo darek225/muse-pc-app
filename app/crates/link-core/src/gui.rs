@@ -353,7 +353,7 @@ mod imp {
             HGDIOBJ, SRCCOPY,
         };
 
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.0.is_null() {
             return Err("screenshot: CreateCompatibleDC failed".into());
         }
