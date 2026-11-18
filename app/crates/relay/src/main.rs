@@ -296,9 +296,17 @@ async fn handle_conn(
                         writer.abort();
                         anyhow::bail!("pairing required or wrong code");
                     }
+                } else {
+                    // Queueing is for paired links only: an unpaired
+                    // link whose device has never announced a code can
+                    // never authorize queued requests (the device
+                    // would refuse them as bad signature, having no
+                    // client pin). Reject like a wrong code.
+                    writer.abort();
+                    anyhow::bail!(
+                        "pairing required or wrong code: device has not announced a code yet"
+                    );
                 }
-                // expected None: device has not announced a code yet
-                // (pre-device queueing) — accept for back-compat.
             } else if let (Some(expected), Some(presented)) =
                 (room.expected_pairing_code.clone(), hello_pairing.clone())
             {
