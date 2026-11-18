@@ -221,3 +221,25 @@ PASS: testP5
 - Screenshot capture uses GDI BitBlt per spec; windows that
   resist GDI capture (some GPU/DirectX surfaces) can come back
   black. DXGI is a later slice by design.
+
+## P6 ADDENDUM (2026-11-18, parent-run on DAREK225)
+
+P6 was deferred until the PC was on. Executed 2026-11-18 ~17:43 EST
+against the installed master build (928c33e; app + race-fixed relay),
+client = CI muse-link.exe, key C:\Users\darek\client-win.key (pin
+fp f102347224852c8a, re-pinned on reconnect per audit).
+
+- UIA: `muse-link uia` held for approval
+  (appr-1795041792154-18912-0, capability=gui detail=uia_snapshot),
+  `approve` sent approve_once, device audit
+  `uia_snapshot nodes=308 truncated=false`, client stdout 60,084
+  bytes of tree JSON. The tree contains the chat pane itself
+  (Intermediate D3D Window at [324,253,656,590] with an
+  EmbeddedBrowserTabRootView child).
+- Screenshot: `muse-link shot p6-shot.png` held for approval
+  (capability=gui detail=screenshot), approved once, device audit
+  `screenshot width=1280 height=720 bytes=1320235`; file magic
+  137 80 78 71 (PNG); image visually verified by the parent (real
+  desktop, Muse PC window, muse.ai sign-in page in the pane).
+
+P6: PASS. Phase 3 is complete: P1-P6 all verified.
