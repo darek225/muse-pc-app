@@ -1,0 +1,52 @@
+name: build-windows
+
+# Builds the full workspace and the NSIS installer on a GitHub
+# Windows runner, so the app can be finished and verified without
+# Darek's PC being on. The installer lands as a run artifact;
+# installing it on the PC is the only step that needs the PC.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install UI deps
+        working-directory: app/ui
+        run: npm install
+
+      - name: Build workspace (compile gate)
+        working-directory: app
+        run: cargo build
+
+      - name: Bundle app (release + NSIS installer)
+        working-directory: app/crates/desktop
+        run: ..\..\ui\node_modules\.bin\tauri.cmd build
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-pc-installer
+          path: app/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Upload link binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-pc-binaries
+          path: |
+            app/target/debug/relay.exe
+            app/target/debug/agent.exe
+            app/target/debug/muse-link.exe
+          if-no-files-found: error
