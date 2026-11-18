@@ -184,10 +184,10 @@ fn chat_set_bounds(
     // First bounds report: create the pane. Creating it inline in
     // this command HANGS on Windows (verified 2026-11-18 on
     // DAREK225: add_child called from the command handler never
-    // returned, no error, pane never attached). Defer creation to
-    // the main thread via run_on_main_thread and return at once;
-    // the frontend keeps reporting bounds, and the creator reads
-    // the latest from pending_bounds when it runs.
+    // returned, no error, pane never attached). Creation is
+    // deferred to a worker thread (below) and this command returns
+    // at once; the frontend keeps reporting bounds, and the
+    // creator reads the latest from pending_bounds when it runs.
     if width < 10.0 || height < 10.0 {
         return Ok(());
     }
@@ -201,16 +201,19 @@ fn chat_set_bounds(
     {
         return Ok(()); // creation already scheduled
     }
-    pane_log(&app, "scheduling pane creation on main thread");
+    // add_child blocks until the event loop performs the creation,
+    // so calling it FROM the main thread (command handler or a
+    // run_on_main_thread closure) deadlocks: both hung on DAREK225
+    // (chat-pane.log 2026-11-18, two builds). A dedicated worker
+    // thread leaves the event loop free to do the work.
+    pane_log(&app, "spawning pane creator thread");
     let app2 = app.clone();
     let webview_slot = state.webview.clone();
     let pending = state.pending_bounds.clone();
     let creating = state.creating.clone();
-    let scheduled = app.run_on_main_thread(move || {
-        let finish = |app2: &tauri::AppHandle,
-                      creating: &Arc<std::sync::atomic::AtomicBool>| {
+    std::thread::spawn(move || {
+        let finish = |creating: &Arc<std::sync::atomic::AtomicBool>| {
             creating.store(false, std::sync::atomic::Ordering::SeqCst);
-            let _ = app2;
         };
         let bounds = {
             let pb = pending.lock().ok();
@@ -218,24 +221,24 @@ fn chat_set_bounds(
         };
         let Some((x, y, w, h)) = bounds else {
             pane_log(&app2, "creator ran with no pending bounds");
-            finish(&app2, &creating);
+            finish(&creating);
             return;
         };
         let Some(window) = app2.get_window("main") else {
             pane_log(&app2, "creator: main window missing");
-            finish(&app2, &creating);
+            finish(&creating);
             return;
         };
         let scale = window.scale_factor().unwrap_or(0.0);
         pane_log(
             &app2,
-            &format!("creating pane on main thread: x={x} y={y} w={w} h={h} scale={scale}"),
+            &format!("creating pane on worker thread: x={x} y={y} w={w} h={h} scale={scale}"),
         );
         let chat_url = match tauri::Url::parse("https://muse.ai") {
             Ok(u) => u,
             Err(e) => {
                 pane_log(&app2, &format!("chat url parse failed: {e}"));
-                finish(&app2, &creating);
+                finish(&creating);
                 return;
             }
         };
@@ -278,15 +281,8 @@ fn chat_set_bounds(
                 pane_log(&app2, &format!("create FAILED: {e}"));
             }
         }
-        finish(&app2, &creating);
+        finish(&creating);
     });
-    if let Err(e) = scheduled {
-        state
-            .creating
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        pane_log(&app, &format!("run_on_main_thread failed: {e}"));
-        return Err(e.to_string());
-    }
     Ok(())
 }
 
