@@ -104,9 +104,9 @@ export default function App() {
         });
         retries = 0;
       } catch {
-        // First creation can race window realization; retry a few
-        // times, then leave the panel note visible.
-        if (retries < 10) {
+        // First creation can race window realization; retry for a
+        // full minute, then leave the panel note visible.
+        if (retries < 60) {
           retries += 1;
           retryTimer = setTimeout(report, 1000);
         }

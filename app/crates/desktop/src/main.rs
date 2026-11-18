@@ -118,6 +118,30 @@ fn env_or(key: &str, default: &str) -> String {
 /// the user's own session: main chat and every side chat (DESIGN s13).
 struct ChatState {
     webview: Arc<std::sync::Mutex<Option<tauri::Webview>>>,
+    bounds_calls: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Append a line to link/chat-pane.log in the app data dir. The pane
+/// is native-only UI; without this log its failures are invisible
+/// (verified 2026-11-18: pane blank on DAREK225, no trace anywhere).
+fn pane_log(app: &tauri::AppHandle, msg: &str) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let dir = dir.join("link");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("chat-pane.log"))
+    {
+        let _ = writeln!(f, "{ts} {msg}");
+    }
 }
 
 #[tauri::command]
@@ -129,6 +153,15 @@ fn chat_set_bounds(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
+    let call_no = state
+        .bounds_calls
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if call_no < 5 {
+        pane_log(
+            &app,
+            &format!("bounds call {call_no}: x={x} y={y} w={width} h={height}"),
+        );
+    }
     {
         let guard = state.webview.lock().map_err(|e| e.to_string())?;
         if let Some(wv) = guard.as_ref() {
@@ -152,17 +185,24 @@ fn chat_set_bounds(
         return Ok(());
     }
     let window = app.get_window("main").ok_or("main window missing")?;
+    let scale = window.scale_factor().unwrap_or(0.0);
+    pane_log(
+        &app,
+        &format!("creating pane: x={x} y={y} w={width} h={height} scale={scale}"),
+    );
     let chat_url = tauri::Url::parse("https://muse.ai").map_err(|e| e.to_string())?;
-    let chat = window
-        .add_child(
-            tauri::webview::WebviewBuilder::new(
-                "chat",
-                tauri::WebviewUrl::External(chat_url),
-            ),
-            tauri::LogicalPosition::new(x, y),
-            tauri::LogicalSize::new(width, height),
-        )
-        .map_err(|e| e.to_string())?;
+    let chat = match window.add_child(
+        tauri::webview::WebviewBuilder::new("chat", tauri::WebviewUrl::External(chat_url)),
+        tauri::LogicalPosition::new(x, y),
+        tauri::LogicalSize::new(width, height),
+    ) {
+        Ok(wv) => wv,
+        Err(e) => {
+            pane_log(&app, &format!("create FAILED: {e}"));
+            return Err(e.to_string());
+        }
+    };
+    pane_log(&app, "pane created ok");
     let mut guard = state.webview.lock().map_err(|e| e.to_string())?;
     *guard = Some(chat);
     Ok(())
@@ -214,6 +254,7 @@ fn main() {
             // panel's rect.
             app.manage(ChatState {
                 webview: Arc::new(std::sync::Mutex::new(None)),
+                bounds_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
             let runner = device.clone();
             tauri::async_runtime::spawn(async move {
