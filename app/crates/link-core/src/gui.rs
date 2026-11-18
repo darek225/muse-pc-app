@@ -363,7 +363,7 @@ mod imp {
             return Err("screenshot: CreateCompatibleBitmap failed".into());
         }
         let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
-        let blit = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, SRCCOPY);
+        let blit = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
         let _ = SelectObject(mem_dc, old);
         if blit.is_err() {
             let _ = DeleteObject(HGDIOBJ(bmp.0));
