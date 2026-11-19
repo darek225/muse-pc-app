@@ -75,6 +75,35 @@ impl Default for DeviceConfig {
     }
 }
 
+/// Build the relay connect URL with the `link` query param.
+///
+/// tokio-tungstenite's `connect_async` on a pathless URL like
+/// `ws://127.0.0.1:8793?link=dev-link` emits the request line
+/// `GET ?link=dev-link HTTP/1.1` (no leading "/" in the request
+/// target). Strict HTTP servers (Cloudflare workerd/edge) reject
+/// it with 400 Bad Request; the lenient Rust relay accepted it,
+/// hiding the bug. Ensuring a "/" path before the query fixes it.
+pub fn relay_connect_url(relay_url: &str, link_id: &str) -> String {
+    if link_id.is_empty() || relay_url.contains("link=") {
+        return relay_url.to_string();
+    }
+    let (head, tail) = match relay_url.split_once('?') {
+        Some((h, t)) => (h.to_string(), Some(t.to_string())),
+        None => (relay_url.to_string(), None),
+    };
+    let mut head = head;
+    if let Some((_scheme, rest)) = head.split_once("://") {
+        if !rest.contains('/') {
+            head.push('/');
+        }
+    }
+    match tail {
+        None => format!("{head}?link={link_id}"),
+        Some(t) if t.is_empty() => format!("{head}?link={link_id}"),
+        Some(t) => format!("{head}?{t}&link={link_id}"),
+    }
+}
+
 /// A pending approval as exposed to local surfaces (Tauri).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PendingApproval {
@@ -154,13 +183,18 @@ fn gen_pairing_code() -> String {
 }
 
 impl Device {
-    pub fn new(cfg: DeviceConfig, events: EventSink) -> Result<Arc<Self>> {
+    pub fn new(mut cfg: DeviceConfig, events: EventSink) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let tiers = std::fs::read_to_string(cfg.data_dir.join("tiers.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let (pubkey, generated) = load_or_create_keypair(&cfg.data_dir);
+        if cfg.link_id.is_empty() {
+            if let Some(pk) = &pubkey {
+                cfg.link_id = crate::keys::derive_link_id(pk);
+            }
+        }
         let pairing_code = gen_pairing_code();
         let pairing = serde_json::json!({"code": pairing_code, "link_id": cfg.link_id});
         let _ = std::fs::write(
@@ -190,6 +224,9 @@ impl Device {
 
     pub fn device_name(&self) -> &str {
         &self.cfg.device_name
+    }
+    pub fn link_id(&self) -> &str {
+        &self.cfg.link_id
     }
     pub fn is_paused(&self) -> bool {
         self.state.is_paused()
@@ -516,7 +553,8 @@ impl Device {
     }
 
     async fn serve_once(self: &Arc<Self>) -> Result<()> {
-        let (ws, _) = tokio_tungstenite::connect_async(&self.cfg.relay_url).await?;
+        let relay_url = relay_connect_url(&self.cfg.relay_url, &self.cfg.link_id);
+        let (ws, _) = tokio_tungstenite::connect_async(&relay_url).await?;
         let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         *self.out_sender.lock().await = Some(out_tx.clone());
@@ -1262,5 +1300,34 @@ fn parse_payload_meta(payload: &str) -> (Option<String>, &'static str) {
     match serde_json::from_str::<Msg>(payload) {
         Ok(m) => (request_id_of(&m).map(|s| s.to_string()), msg_type(&m)),
         Err(_) => (None, "unparseable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_connect_url;
+
+    #[test]
+    fn relay_connect_url_examples() {
+        assert_eq!(
+            relay_connect_url("ws://127.0.0.1:8793", "dev-link"),
+            "ws://127.0.0.1:8793/?link=dev-link"
+        );
+        assert_eq!(
+            relay_connect_url("ws://127.0.0.1:8793/", "dev-link"),
+            "ws://127.0.0.1:8793/?link=dev-link"
+        );
+        assert_eq!(
+            relay_connect_url("wss://relay.example.workers.dev", "link-ab12"),
+            "wss://relay.example.workers.dev/?link=link-ab12"
+        );
+        assert_eq!(
+            relay_connect_url("ws://h:1/base", "x"),
+            "ws://h:1/base?link=x"
+        );
+        assert_eq!(
+            relay_connect_url("ws://h:1?foo=bar", "x"),
+            "ws://h:1/?foo=bar&link=x"
+        );
     }
 }

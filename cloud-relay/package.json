@@ -1,0 +1,1 @@
+{"devDependencies":{"wrangler":"^4.0.0","ws":"^8.0.0"},"name":"muse-pc-relay","private":true,"scripts":{"deploy:dry":"wrangler deploy --dry-run","dev":"wrangler dev","test":"node tests/run.mjs"},"type":"module","version":"1.0.0"}

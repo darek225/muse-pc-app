@@ -24,6 +24,7 @@ struct LinkStateOut {
     connected: bool,
     paused: bool,
     device_name: String,
+    link_id: String,
 }
 
 #[tauri::command]
@@ -32,6 +33,7 @@ fn link_state(state: State<AppState>) -> LinkStateOut {
         connected: state.connected.load(Ordering::SeqCst),
         paused: state.device.is_paused(),
         device_name: state.device.device_name().to_string(),
+        link_id: state.device.link_id().to_string(),
     }
 }
 
@@ -299,7 +301,7 @@ fn main() {
                 .unwrap_or(120);
             let cfg = DeviceConfig {
                 relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
-                link_id: env_or("MUSE_LINK_ID", "dev-link"),
+                link_id: std::env::var("MUSE_LINK_ID").unwrap_or_default(),
                 token: env_or("MUSE_LINK_TOKEN", "dev-token"),
                 device_name,
                 data_dir,

@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
         .unwrap_or(120);
     let cfg = DeviceConfig {
         relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
-        link_id: env_or("MUSE_LINK_ID", "dev-link"),
+        link_id: std::env::var("MUSE_LINK_ID").unwrap_or_default(),
         token: env_or("MUSE_LINK_TOKEN", "dev-token"),
         device_name: env_or("MUSE_DEVICE_NAME", "DEV-PC"),
         data_dir,

@@ -88,7 +88,8 @@ async fn main() -> Result<()> {
     let client_pubkey = client_key
         .as_ref()
         .map(|k| link_core::keys::pubkey_hex(k));
-    let (ws, _) = tokio_tungstenite::connect_async(&relay_url)
+    let connect_url = link_core::device::relay_connect_url(&relay_url, &link_id);
+    let (ws, _) = tokio_tungstenite::connect_async(&connect_url)
         .await
         .with_context(|| format!("connect relay {relay_url}"))?;
     let (mut sink, mut stream) = ws.split();

@@ -41,6 +41,7 @@ interface LinkState {
   connected: boolean;
   paused: boolean;
   device_name: string;
+  link_id: string;
 }
 
 interface Job {
@@ -76,6 +77,7 @@ export default function App() {
     file_write: "ask",
   });
   const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [linkId, setLinkId] = useState<string>("");
   const [record, setRecord] = useState<RecordEntry[]>([]);
   const [uptimeBase, setUptimeBase] = useState<number | null>(null);
   const [view, setView] = useState<"chat" | "devices" | "log" | "tiers">("chat");
@@ -155,6 +157,7 @@ export default function App() {
         setConnected(st.connected);
         setPaused(st.paused);
         setDeviceName(st.device_name);
+        setLinkId(st.link_id ?? "");
         if (st.connected) setUptimeBase(Date.now());
         try {
           const pending = await invoke<PendingApproval[]>("pending_approvals");
@@ -402,6 +405,9 @@ export default function App() {
                   {inTauri && pairingCode && (
                     <div className="vrow"><span>PAIRING CODE</span><span>{pairingCode}</span></div>
                   )}
+                  {inTauri && linkId && (
+                    <div className="vrow"><span>LINK ID</span><span>{linkId}</span></div>
+                  )}
                   <div className="vnote">
                     Jobs and authorization slips for this device print on
                     Panel B as they happen.
@@ -498,7 +504,7 @@ export default function App() {
             </div>
             {inTauri && pairingCode && (
               <div className="etch" style={{ marginTop: 6 }}>
-                Pairing code: {pairingCode}
+                Pairing code: {pairingCode}{linkId ? ` · Link: ${linkId}` : ""}
               </div>
             )}
           </div>
