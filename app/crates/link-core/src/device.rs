@@ -810,6 +810,35 @@ impl Device {
                     dev.screenshot_task(id, max_width, out).await;
                 });
             }
+            Msg::UiaAction {
+                id,
+                snapshot_id,
+                node,
+                action,
+                value,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.uia_action_task(id, snapshot_id, node, action, value, out)
+                        .await;
+                });
+            }
+            Msg::Input {
+                id,
+                kind,
+                x,
+                y,
+                text,
+                keys,
+                delta,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.input_task(id, kind, x, y, text, keys, delta, out).await;
+                });
+            }
             _ => {}
         }
     }
@@ -1125,6 +1154,7 @@ impl Device {
                         json: outcome.json,
                         node_count: outcome.node_count,
                         truncated: outcome.truncated,
+                        snapshot_id: outcome.snapshot_id,
                     },
                 );
             }
@@ -1132,6 +1162,124 @@ impl Device {
                 let _ = self
                     .audit
                     .record("device", "gui_error", &format!("kind=uia_snapshot msg={e}"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::Error {
+                        id: Some(id),
+                        message: e,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn uia_action_task(
+        self: Arc<Self>,
+        id: String,
+        snapshot_id: String,
+        node: u32,
+        action: String,
+        value: Option<String>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Approval detail names the target element when the
+        // snapshot is still cached; set_value shows only the
+        // value's char count, never the value (A10, no secrets).
+        let mut detail = match crate::gui::snapshot_descriptor(&snapshot_id, node) {
+            Some((name, control_type)) => {
+                format!("uia_action {action} on {control_type} \"{name}\"")
+            }
+            None => format!("uia_action {action} on snapshot {snapshot_id} node {node}"),
+        };
+        if action == "set_value" {
+            let n = value.as_deref().map(|v| v.chars().count()).unwrap_or(0);
+            detail.push_str(&format!(" ({n} chars)"));
+        }
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::gui::uia_action(&snapshot_id, node, &action, value).await {
+            Ok(()) => {
+                let _ = self.audit.record("client", "uia_action", &detail).await;
+                send(&out, &Msg::UiaActionDone { id, action });
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=uia_action msg={e}"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::Error {
+                        id: Some(id),
+                        message: e,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn input_task(
+        self: Arc<Self>,
+        id: String,
+        kind: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        text: Option<String>,
+        keys: Option<String>,
+        delta: Option<i32>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Approval detail by kind; `type` shows the char count
+        // only, never the text itself (A10, no secrets).
+        let detail = match kind.as_str() {
+            "click" | "double_click" | "right_click" => format!(
+                "input {kind} at ({}, {})",
+                x.unwrap_or_default(),
+                y.unwrap_or_default()
+            ),
+            "type" => format!(
+                "input type {} chars",
+                text.as_deref().map(|s| s.chars().count()).unwrap_or(0)
+            ),
+            "key" => format!("input key {}", keys.as_deref().unwrap_or_default()),
+            "scroll" => format!(
+                "input scroll at ({}, {}) delta {}",
+                x.unwrap_or_default(),
+                y.unwrap_or_default(),
+                delta.unwrap_or_default()
+            ),
+            _ => format!("input {kind}"),
+        };
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        let req = crate::gui::InputRequest {
+            kind: kind.clone(),
+            x,
+            y,
+            text,
+            keys,
+            delta,
+        };
+        match crate::gui::send_input(req).await {
+            Ok(()) => {
+                let _ = self.audit.record("client", "input", &detail).await;
+                send(&out, &Msg::InputDone { id, kind });
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=input msg={e}"))
                     .await;
                 send(
                     &out,
@@ -1227,6 +1375,8 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::McpCall { .. }
             | Msg::UiaSnapshot { .. }
             | Msg::Screenshot { .. }
+            | Msg::UiaAction { .. }
+            | Msg::Input { .. }
     )
 }
 
@@ -1243,7 +1393,9 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::McpList { id }
         | Msg::McpCall { id, .. }
         | Msg::UiaSnapshot { id, .. }
-        | Msg::Screenshot { id, .. } => Some(id),
+        | Msg::Screenshot { id, .. }
+        | Msg::UiaAction { id, .. }
+        | Msg::Input { id, .. } => Some(id),
         _ => None,
     }
 }
@@ -1286,6 +1438,10 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::UiaTree { .. } => "uia_tree",
         Msg::Screenshot { .. } => "screenshot",
         Msg::ScreenshotData { .. } => "screenshot_data",
+        Msg::UiaAction { .. } => "uia_action",
+        Msg::UiaActionDone { .. } => "uia_action_done",
+        Msg::Input { .. } => "input",
+        Msg::InputDone { .. } => "input_done",
         Msg::Signed { .. } => "signed",
         Msg::ClientKey { .. } => "client_key",
         Msg::PairingCompleted => "pairing_completed",
