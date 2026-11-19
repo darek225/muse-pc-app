@@ -553,6 +553,7 @@ impl Device {
     }
 
     async fn serve_once(self: &Arc<Self>) -> Result<()> {
+        crate::ensure_crypto_provider();
         let relay_url = relay_connect_url(&self.cfg.relay_url, &self.cfg.link_id);
         let (ws, _) = tokio_tungstenite::connect_async(&relay_url).await?;
         let (mut sink, mut stream) = ws.split();

@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Phase 3 GUI slice: Windows-only platform deps for gui.rs (UIA +
 # GDI capture + PNG encode). Target-gated so Linux builds (agent,
