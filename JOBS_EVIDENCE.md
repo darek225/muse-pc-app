@@ -138,3 +138,27 @@ MUSE_LINK_ID=dev-link for all live suites):
 - Windows CI: run 44462750614 on tip cbef086 (triggered via
   `gh workflow run build-windows.yml` after no push-triggered run
   appeared), completed SUCCESS.
+
+### Coordinator independent verification, fix slice (2026-11-19)
+
+Re-run by the coordinator against its own desktop-excluded scratch
+build of the branch tip cb4c5e5 (~/workspace/.tmp-build/jobs-verify-copy),
+not the worker's binaries; fix diff read line-by-line first
+(cbef086 touches only procs.rs: JoinHandle return, slot field,
+handles stored before waiter spawn, waiter takes + awaits both
+handles before setting done / sending ProcDone, exactly as spec'd):
+
+- Offline scratch build: exit 0.
+- `cargo test -p link-core`: 11 passed, 0 failed.
+- Jobs suite (run_tests_jobs.sh): PASS=4 FAIL=0; J4 exact
+  (2000 lines, first 501, last 2500).
+- Jobs stress (run_tests_jobs_stress.sh): J4-STRESS: 10/10, every
+  run exactly 2000 / 501 / 2500 on the coordinator's binaries.
+- Phase 3 regression suite: PASS=30 FAIL=0. Input suite:
+  PASS=13 FAIL=0. CF suite (npm test): PASS=14 FAIL=0.
+- Windows CI: run 44462750614 verified via `gh run view`:
+  completed, conclusion success, headSha cbef086 (the fix commit).
+
+Fix-slice criteria: EOF gate implemented as prescribed, J4 stress
+10/10 (worker + coordinator runs), all regression suites green,
+Windows CI SUCCESS. J6 remains DEFERRED (parent, on-PC).
