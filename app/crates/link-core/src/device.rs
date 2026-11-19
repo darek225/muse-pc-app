@@ -839,6 +839,13 @@ impl Device {
                     dev.input_task(id, kind, x, y, text, keys, delta, out).await;
                 });
             }
+            Msg::InputBatch { id, steps } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.input_batch_task(id, steps, out).await;
+                });
+            }
             _ => {}
         }
     }
@@ -1292,6 +1299,93 @@ impl Device {
         }
     }
 
+    async fn input_batch_task(
+        self: Arc<Self>,
+        id: String,
+        steps: Vec<crate::protocol::BatchStep>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        use crate::protocol::BatchStep;
+        // Pre-validate the whole batch: an approval never covers
+        // a batch the device would refuse to run (step cap, wait
+        // cap, per-step shapes). Refused before any approval.
+        if let Err(e) = crate::gui::validate_batch(&steps) {
+            self.refuse(&out, &id, e).await;
+            return;
+        }
+        // ONE approval for the whole batch; the detail is the
+        // digest (type steps are char counts, never text).
+        let digest = crate::gui::batch_digest(&steps, &|sid, n| {
+            crate::gui::snapshot_descriptor(sid, n)
+        });
+        let detail = format!("batch ({} steps): {}", steps.len(), digest);
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        // Execute locally, sequentially, no per-step round trip
+        // or gating. Stop at the first failing step.
+        let mut results: Vec<crate::protocol::StepResult> = Vec::new();
+        let mut failed_index: Option<usize> = None;
+        let mut error: Option<String> = None;
+        for (i, step) in steps.iter().enumerate() {
+            let r: Result<(), String> = match step {
+                BatchStep::Wait { ms } => {
+                    tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                    Ok(())
+                }
+                BatchStep::UiaAction {
+                    snapshot_id,
+                    node,
+                    action,
+                    value,
+                } => {
+                    crate::gui::uia_action(snapshot_id, *node, action, value.clone()).await
+                }
+                _ => match crate::gui::batch_step_input_request(step) {
+                    Some(req) => crate::gui::send_input(req).await,
+                    None => Err("unhandled batch step".into()),
+                },
+            };
+            match r {
+                Ok(()) => results.push(crate::protocol::StepResult {
+                    ok: true,
+                    error: None,
+                }),
+                Err(e) => {
+                    results.push(crate::protocol::StepResult {
+                        ok: false,
+                        error: Some(e.clone()),
+                    });
+                    failed_index = Some(i);
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        let done = results.iter().filter(|r| r.ok).count();
+        let _ = self
+            .audit
+            .record(
+                "client",
+                "input_batch",
+                &format!("{detail} | done={done} failed_index={failed_index:?}"),
+            )
+            .await;
+        send(
+            &out,
+            &Msg::InputBatchDone {
+                id,
+                results,
+                failed_index,
+                error,
+            },
+        );
+    }
+
     async fn screenshot_task(
         self: Arc<Self>,
         id: String,
@@ -1377,6 +1471,7 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::Screenshot { .. }
             | Msg::UiaAction { .. }
             | Msg::Input { .. }
+            | Msg::InputBatch { .. }
     )
 }
 
@@ -1395,7 +1490,8 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::UiaSnapshot { id, .. }
         | Msg::Screenshot { id, .. }
         | Msg::UiaAction { id, .. }
-        | Msg::Input { id, .. } => Some(id),
+        | Msg::Input { id, .. }
+        | Msg::InputBatch { id, .. } => Some(id),
         _ => None,
     }
 }
@@ -1442,6 +1538,8 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::UiaActionDone { .. } => "uia_action_done",
         Msg::Input { .. } => "input",
         Msg::InputDone { .. } => "input_done",
+        Msg::InputBatch { .. } => "input_batch",
+        Msg::InputBatchDone { .. } => "input_batch_done",
         Msg::Signed { .. } => "signed",
         Msg::ClientKey { .. } => "client_key",
         Msg::PairingCompleted => "pairing_completed",

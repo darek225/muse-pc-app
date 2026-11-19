@@ -55,6 +55,7 @@ usage: muse-link <subcommand> ...
   input type <text>        type unicode text (cap 4096 chars)
   input key <combo>        e.g. ctrl+l, win+r, f5
   input scroll <x> <y> <delta>
+  input-batch <file.json>  run a batch of input/uia steps from a JSON file
   shot [out.png] [--max-width N]
                            save a device screenshot PNG";
 
@@ -587,6 +588,45 @@ async fn main() -> Result<()> {
                     Msg::InputDone { id: i, kind: k } if i == id => {
                         println!("input {k} ok");
                         break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "input-batch" => {
+            if args.len() != 2 {
+                anyhow::bail!("usage: muse-link input-batch <file.json>");
+            }
+            let text = std::fs::read_to_string(&args[1])
+                .with_context(|| format!("read {}", args[1]))?;
+            let steps: Vec<link_core::protocol::BatchStep> =
+                serde_json::from_str(&text)
+                    .with_context(|| format!("parse {} as a JSON array of steps", args[1]))?;
+            let id = link_core::new_id("ibatch");
+            send(&Msg::InputBatch {
+                id: id.clone(),
+                steps,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::InputBatchDone { id: i, results, failed_index, error } if i == id => {
+                        let out = serde_json::json!({
+                            "results": results,
+                            "failed_index": failed_index,
+                            "error": error,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_default()
+                        );
+                        break if failed_index.is_none() { 0 } else { 1 };
                     }
                     Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
                         eprintln!("error: {message}");

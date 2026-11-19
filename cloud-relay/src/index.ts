@@ -20,6 +20,7 @@ const REQUEST_TYPES = new Set([
   "screenshot",
   "uia_action",
   "input",
+  "input_batch",
   "signed",
 ]);
 

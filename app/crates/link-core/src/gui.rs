@@ -417,6 +417,134 @@ pub fn validate_input(req: &InputRequest) -> Result<ValidatedInput, String> {
     }
 }
 
+// ----- input batch (pure: digest + validation) -----
+
+/// Max steps in one InputBatch (SPEC_GUI_INPUT.md amendment).
+pub const MAX_BATCH_STEPS: usize = 50;
+/// Cap on a single batch `wait` step, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 10_000;
+
+/// The InputRequest for a batch step's input kinds; None for
+/// wait/uia_action steps (device executes those directly).
+pub fn batch_step_input_request(step: &crate::protocol::BatchStep) -> Option<InputRequest> {
+    use crate::protocol::BatchStep;
+    let (kind, x, y, text, keys, delta) = match step {
+        BatchStep::Click { x, y } => ("click", Some(*x), Some(*y), None, None, None),
+        BatchStep::DoubleClick { x, y } => {
+            ("double_click", Some(*x), Some(*y), None, None, None)
+        }
+        BatchStep::RightClick { x, y } => {
+            ("right_click", Some(*x), Some(*y), None, None, None)
+        }
+        BatchStep::Type { text } => ("type", None, None, Some(text.clone()), None, None),
+        BatchStep::Key { keys } => ("key", None, None, None, Some(keys.clone()), None),
+        BatchStep::Scroll { x, y, delta } => {
+            ("scroll", Some(*x), Some(*y), None, None, Some(*delta))
+        }
+        BatchStep::Wait { .. } | BatchStep::UiaAction { .. } => return None,
+    };
+    Some(InputRequest {
+        kind: kind.to_string(),
+        x,
+        y,
+        text,
+        keys,
+        delta,
+    })
+}
+
+/// One-line digest fragment for a batch step, for approval
+/// details and audit. Typed text NEVER appears: a type step is
+/// only its char count. `resolve` maps (snapshot_id, node) to a
+/// cached element's (name, control_type) when available.
+pub fn batch_step_digest(
+    step: &crate::protocol::BatchStep,
+    resolve: &dyn Fn(&str, u32) -> Option<(String, String)>,
+) -> String {
+    use crate::protocol::BatchStep;
+    match step {
+        BatchStep::Click { .. } => "click".to_string(),
+        BatchStep::DoubleClick { .. } => "double_click".to_string(),
+        BatchStep::RightClick { .. } => "right_click".to_string(),
+        BatchStep::Scroll { .. } => "scroll".to_string(),
+        BatchStep::Type { text } => format!("type({} chars)", text.chars().count()),
+        BatchStep::Key { keys } => format!("key {keys}"),
+        BatchStep::Wait { ms } => format!("wait {ms}ms"),
+        BatchStep::UiaAction {
+            snapshot_id,
+            node,
+            action,
+            ..
+        } => match resolve(snapshot_id, *node) {
+            Some((name, _)) => format!("uia {action} '{name}'"),
+            None => format!("uia {action} node {node}"),
+        },
+    }
+}
+
+/// The full batch digest: step fragments joined with ", ".
+pub fn batch_digest(
+    steps: &[crate::protocol::BatchStep],
+    resolve: &dyn Fn(&str, u32) -> Option<(String, String)>,
+) -> String {
+    steps
+        .iter()
+        .map(|s| batch_step_digest(s, resolve))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validate a whole batch BEFORE approval, so an approval never
+/// covers a batch the device would refuse to run: step-count
+/// cap, per-step input validation, wait cap, set_value shape.
+pub fn validate_batch(steps: &[crate::protocol::BatchStep]) -> Result<(), String> {
+    use crate::protocol::BatchStep;
+    if steps.is_empty() {
+        return Err("input_batch has no steps".into());
+    }
+    if steps.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "input_batch exceeds {MAX_BATCH_STEPS} steps ({} given)",
+            steps.len()
+        ));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            BatchStep::Wait { ms } => {
+                if *ms > MAX_WAIT_MS {
+                    return Err(format!(
+                        "input_batch step {i}: wait {ms}ms exceeds cap {MAX_WAIT_MS}ms"
+                    ));
+                }
+            }
+            BatchStep::UiaAction {
+                action, value, ..
+            } => match action.as_str() {
+                "invoke" | "toggle" | "expand" | "collapse" | "select" | "focus" => {}
+                "set_value" => {
+                    if value.is_none() {
+                        return Err(format!(
+                            "input_batch step {i}: set_value requires a value"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "input_batch step {i}: unknown uia action: {other}"
+                    ));
+                }
+            },
+            _ => {
+                let req = batch_step_input_request(step)
+                    .ok_or_else(|| format!("input_batch step {i}: unhandled step kind"))?;
+                validate_input(&req)
+                    .map_err(|e| format!("input_batch step {i}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn screenshot(max_width: Option<u32>) -> Result<ShotOutcome, String> {
     let max_width = max_width.filter(|n| *n > 0).unwrap_or(DEFAULT_MAX_WIDTH);
     imp::screenshot(max_width).await
@@ -1305,5 +1433,93 @@ mod tests {
         let evicted = store.insert("fresh".into(), descriptors(1), SNAPSHOT_TTL_MS + 1);
         assert_eq!(evicted, vec!["old".to_string()]);
         assert!(store.prune(SNAPSHOT_TTL_MS + 1).is_empty());
+    }
+
+    use crate::protocol::BatchStep;
+
+    fn waits(n: usize) -> Vec<BatchStep> {
+        (0..n).map(|_| BatchStep::Wait { ms: 1 }).collect()
+    }
+
+    #[test]
+    fn batch_caps_and_step_validation() {
+        assert!(validate_batch(&waits(MAX_BATCH_STEPS)).is_ok(), "50 steps ok");
+        let e = validate_batch(&waits(MAX_BATCH_STEPS + 1)).unwrap_err();
+        assert!(e.contains("50"), "cap error names the cap: {e}");
+        assert!(validate_batch(&[]).is_err(), "empty batch rejected");
+        assert!(
+            validate_batch(&[BatchStep::Wait { ms: MAX_WAIT_MS }]).is_ok(),
+            "wait at cap ok"
+        );
+        assert!(
+            validate_batch(&[BatchStep::Wait { ms: MAX_WAIT_MS + 1 }]).is_err(),
+            "wait over cap rejected"
+        );
+        assert!(
+            validate_batch(&[BatchStep::Type {
+                text: "x".repeat(MAX_TYPE_CHARS + 1)
+            }])
+            .is_err(),
+            "over-cap type step rejected"
+        );
+        assert!(
+            validate_batch(&[BatchStep::Key {
+                keys: "ctrl+banana".into()
+            }])
+            .is_err(),
+            "bad key step rejected"
+        );
+        assert!(
+            validate_batch(&[BatchStep::UiaAction {
+                snapshot_id: "s".into(),
+                node: 0,
+                action: "set_value".into(),
+                value: None,
+            }])
+            .is_err(),
+            "set_value without value rejected"
+        );
+        assert!(
+            validate_batch(&[BatchStep::UiaAction {
+                snapshot_id: "s".into(),
+                node: 0,
+                action: "explode".into(),
+                value: None,
+            }])
+            .is_err(),
+            "unknown uia action rejected"
+        );
+    }
+
+    #[test]
+    fn batch_digest_shape_and_no_text_leak() {
+        let resolve = |_: &str, _: u32| Some(("Save".to_string(), "Button".to_string()));
+        let steps = vec![
+            BatchStep::Click { x: 1, y: 2 },
+            BatchStep::Type {
+                text: "SECRET-TEXT-123".into(),
+            },
+            BatchStep::Key { keys: "enter".into() },
+            BatchStep::Wait { ms: 500 },
+            BatchStep::UiaAction {
+                snapshot_id: "snap1".into(),
+                node: 3,
+                action: "invoke".into(),
+                value: None,
+            },
+        ];
+        let d = batch_digest(&steps, &resolve);
+        assert!(d.contains("click"), "digest: {d}");
+        assert!(d.contains("type(15 chars)"), "digest: {d}");
+        assert!(d.contains("key enter"), "digest: {d}");
+        assert!(d.contains("wait 500ms"), "digest: {d}");
+        assert!(d.contains("uia invoke 'Save'"), "digest: {d}");
+        assert!(!d.contains("SECRET-TEXT-123"), "digest leaks text: {d}");
+
+        // Unresolved snapshot falls back to the node number.
+        let none = |_: &str, _: u32| None;
+        let d2 = batch_digest(&steps, &none);
+        assert!(d2.contains("uia invoke node 3"), "digest: {d2}");
+        assert!(!d2.contains("SECRET-TEXT-123"), "digest leaks text: {d2}");
     }
 }

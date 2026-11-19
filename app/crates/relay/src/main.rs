@@ -142,6 +142,7 @@ fn is_request(v: &Value) -> bool {
             | Some("screenshot")
             | Some("uia_action")
             | Some("input")
+            | Some("input_batch")
             | Some("signed")
     )
 }
