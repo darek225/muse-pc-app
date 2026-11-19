@@ -15,6 +15,24 @@ pub mod tiers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Once;
+
+static CRYPTO_PROVIDER_INIT: Once = Once::new();
+
+/// Install the process-level Rustls CryptoProvider (ring) exactly
+/// once. Required before any `wss://` connection via
+/// tokio-tungstenite/rustls 0.23: without an explicit provider,
+/// rustls panics with "Could not automatically determine the
+/// process-level CryptoProvider from Rustls crate features"
+/// because the workspace enables rustls via
+/// `rustls-tls-webpki-roots` without a provider feature.
+/// `install_default` returns Err if a provider is already
+/// installed; that case is ignored.
+pub fn ensure_crypto_provider() {
+    CRYPTO_PROVIDER_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 /// Runtime link state shared across handlers. `paused` is the kill
 /// switch: when true, every capability is refused at the core, no
