@@ -180,7 +180,7 @@ pub enum Msg {
     },
     ProcEntries {
         id: String,
-        entries: Vec<String>,
+        entries: Vec<ProcEntry>,
     },
     ProcKill {
         id: String,
@@ -190,6 +190,43 @@ pub enum Msg {
         id: String,
         proc_id: String,
         ok: bool,
+    },
+    /// Client -> device: recover the retained output tail of a
+    /// tracked proc (SPEC_LONG_JOBS.md gap 1). `lines` caps how
+    /// many of the newest retained lines come back.
+    ProcTail {
+        id: String,
+        proc_id: String,
+        #[serde(default = "default_tail_lines")]
+        lines: u32,
+    },
+    /// Device -> client: proc_tail outcome. `found` false means the
+    /// device has no entry for proc_id; the remaining fields are
+    /// then empty/None. `status` is "running" or "exited".
+    ProcTailResult {
+        id: String,
+        proc_id: String,
+        found: bool,
+        status: String,
+        exit_code: Option<i32>,
+        started_at: Option<u64>,
+        last_output_at: Option<u64>,
+        lines: Vec<String>,
+    },
+    /// Client -> device: write text to a tracked proc's stdin
+    /// (SPEC_LONG_JOBS.md gap 4). Audit logs byte count only.
+    ProcWrite {
+        id: String,
+        proc_id: String,
+        data: String,
+    },
+    /// Device -> client: proc_write outcome; `bytes` is the number
+    /// of bytes written to stdin.
+    ProcWritten {
+        id: String,
+        proc_id: String,
+        ok: bool,
+        bytes: usize,
     },
     /// Client -> device: list configured MCP servers + their tools.
     McpList {
@@ -304,6 +341,22 @@ pub enum Msg {
     },
 }
 
+/// One tracked-proc entry in a ProcEntries reply
+/// (SPEC_LONG_JOBS.md gap 2: stuck-detection metadata).
+/// `status` is "running" or "exited"; `exit_code` is None while
+/// running; `last_output_at` is None until the proc emits a line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcEntry {
+    pub proc_id: String,
+    pub cmd: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub started_at: u64,
+    pub last_output_at: Option<u64>,
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
 /// One step of an InputBatch, discriminated by `kind` in JSON.
 /// The click/type/key/scroll shapes mirror the single `input`
 /// request bodies; `wait` and `uia_action` are batch-only kinds.
@@ -356,4 +409,8 @@ impl Decision {
 
 fn default_timeout() -> u64 {
     300
+}
+
+fn default_tail_lines() -> u32 {
+    200
 }

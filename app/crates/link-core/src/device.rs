@@ -777,6 +777,20 @@ impl Device {
                     dev.proc_kill_task(id, proc_id, out).await;
                 });
             }
+            Msg::ProcTail { id, proc_id, lines } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.proc_tail_task(id, proc_id, lines, out).await;
+                });
+            }
+            Msg::ProcWrite { id, proc_id, data } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.proc_write_task(id, proc_id, data, out).await;
+                });
+            }
             Msg::McpList { id } => {
                 let dev = self.clone();
                 let out = out.clone();
@@ -1058,6 +1072,106 @@ impl Device {
             .record("client", "proc_kill", &format!("{proc_id} ok={ok}"))
             .await;
         send(&out, &Msg::ProcKilled { id, proc_id, ok });
+    }
+
+    async fn proc_tail_task(
+        self: Arc<Self>,
+        id: String,
+        proc_id: String,
+        lines: u32,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Exec, &id, &proc_id, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match self.procs.tail(&proc_id, lines).await {
+            Some(info) => {
+                let _ = self
+                    .audit
+                    .record("client", "proc_tail", &format!("{proc_id} ok=true"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::ProcTailResult {
+                        id,
+                        proc_id,
+                        found: true,
+                        status: info.status,
+                        exit_code: info.exit_code,
+                        started_at: Some(info.started_at),
+                        last_output_at: info.last_output_at,
+                        lines: info.lines,
+                    },
+                );
+            }
+            None => {
+                let _ = self
+                    .audit
+                    .record("client", "proc_tail", &format!("{proc_id} ok=false"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::ProcTailResult {
+                        id,
+                        proc_id,
+                        found: false,
+                        status: "exited".into(),
+                        exit_code: None,
+                        started_at: None,
+                        last_output_at: None,
+                        lines: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn proc_write_task(
+        self: Arc<Self>,
+        id: String,
+        proc_id: String,
+        data: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Gate detail is the proc_id only: the written data never
+        // enters the approval surface or the audit log; the audit
+        // record below carries the byte count only
+        // (SPEC_LONG_JOBS.md rail).
+        if let Err(reason) = self
+            .gate_approval(Capability::Exec, &id, &proc_id, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match self.procs.write(&proc_id, &data).await {
+            Ok(n) => {
+                let _ = self
+                    .audit
+                    .record("client", "proc_write", &format!("{proc_id} bytes={n}"))
+                    .await;
+                send(
+                    &out,
+                    &Msg::ProcWritten {
+                        id,
+                        proc_id,
+                        ok: true,
+                        bytes: n,
+                    },
+                );
+            }
+            Err(e) => send(
+                &out,
+                &Msg::Error {
+                    id: Some(id),
+                    message: e,
+                },
+            ),
+        }
     }
 
     async fn mcp_list_task(self: Arc<Self>, id: String, out: mpsc::UnboundedSender<String>) {
@@ -1465,6 +1579,8 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::ProcStart { .. }
             | Msg::ProcList { .. }
             | Msg::ProcKill { .. }
+            | Msg::ProcTail { .. }
+            | Msg::ProcWrite { .. }
             | Msg::McpList { .. }
             | Msg::McpCall { .. }
             | Msg::UiaSnapshot { .. }
@@ -1485,6 +1601,8 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::ProcStart { id, .. }
         | Msg::ProcList { id }
         | Msg::ProcKill { id, .. }
+        | Msg::ProcTail { id, .. }
+        | Msg::ProcWrite { id, .. }
         | Msg::McpList { id }
         | Msg::McpCall { id, .. }
         | Msg::UiaSnapshot { id, .. }
@@ -1526,6 +1644,10 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::ProcEntries { .. } => "proc_entries",
         Msg::ProcKill { .. } => "proc_kill",
         Msg::ProcKilled { .. } => "proc_killed",
+        Msg::ProcTail { .. } => "proc_tail",
+        Msg::ProcTailResult { .. } => "proc_tail_result",
+        Msg::ProcWrite { .. } => "proc_write",
+        Msg::ProcWritten { .. } => "proc_written",
         Msg::McpList { .. } => "mcp_list",
         Msg::McpServers { .. } => "mcp_servers",
         Msg::McpCall { .. } => "mcp_call",
