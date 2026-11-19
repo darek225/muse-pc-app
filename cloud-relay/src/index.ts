@@ -63,14 +63,21 @@ export class PairRoom extends DurableObject {
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}')
     );
-    // In-memory only, never persisted (mirrors Rust Room).
-    this.expectedPairingCode = null;
+    // The expected pairing code IS persisted here, diverging from
+    // the Rust relay, which keeps it in process memory only. That is
+    // safe for the Rust relay because its process memory lives as
+    // long as the relay session. A Durable Object isolate can be
+    // evicted while its websockets hibernate, which would silently
+    // drop an in-memory code: the device stays connected, but every
+    // later pairing attempt is rejected. Persisting the code in the
+    // meta table makes it survive isolate eviction.
     this.loaded = false;
     this.cache = {
       device_pubkey: null,
       paired: false,
       client_pubkey: null,
       pairing_completed_pending: false,
+      expected_pairing_code: null,
     };
   }
 
@@ -104,6 +111,7 @@ export class PairRoom extends DurableObject {
       ["paired", c.paired],
       ["client_pubkey", c.client_pubkey],
       ["pairing_completed_pending", c.pairing_completed_pending],
+      ["expected_pairing_code", c.expected_pairing_code],
     ];
     for (const [k, v] of entries) {
       this.sql.exec(
@@ -231,7 +239,10 @@ export class PairRoom extends DurableObject {
         }
       }
       if (helloPairing !== null) {
-        this.expectedPairingCode = helloPairing;
+        // Device announced (or replaced) its pairing code: persist
+        // it so it survives isolate eviction.
+        state.expected_pairing_code = helloPairing;
+        dirty = true;
       }
       // Replacement: a different socket currently registered as the
       // device is closed.
@@ -279,11 +290,12 @@ export class PairRoom extends DurableObject {
       // client
       let justPaired = false;
       if (!state.paired) {
-        if (this.expectedPairingCode !== null) {
-          if (helloPairing !== null && helloPairing === this.expectedPairingCode) {
+        if (state.expected_pairing_code !== null) {
+          if (helloPairing !== null && helloPairing === state.expected_pairing_code) {
             state.paired = true;
-            this.expectedPairingCode = null; // burned
+            state.expected_pairing_code = null; // burned, persisted via saveState below
             justPaired = true;
+            dirty = true;
           } else {
             ws.close(1008);
             return;
@@ -293,10 +305,11 @@ export class PairRoom extends DurableObject {
           ws.close(1008);
           return;
         }
-      } else if (this.expectedPairingCode !== null && helloPairing !== null) {
-        if (helloPairing === this.expectedPairingCode) {
-          this.expectedPairingCode = null; // burned
+      } else if (state.expected_pairing_code !== null && helloPairing !== null) {
+        if (helloPairing === state.expected_pairing_code) {
+          state.expected_pairing_code = null; // burned, persisted via saveState below
           justPaired = true;
+          dirty = true;
         }
         // Non-matching presented code on a paired room is ignored.
       }
@@ -340,7 +353,11 @@ export class PairRoom extends DurableObject {
     if (role === "device") {
       if (type === "pairing_code") {
         if (parsed && typeof parsed.code === "string") {
-          this.expectedPairingCode = parsed.code;
+          // Code rotation announced mid-session: persist the
+          // replacement so it survives isolate eviction.
+          const state = this.loadState();
+          state.expected_pairing_code = parsed.code;
+          this.saveState();
         }
         return; // never forwarded
       }

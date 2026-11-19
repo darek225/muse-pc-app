@@ -230,6 +230,19 @@ const c2Link = link("c2room");
 const C2_DEVICE_PUBKEY = `c2-device-pubkey-${runId}`;
 const C2_CLIENT_PUBKEY = `c2-client-pubkey-${runId}`;
 
+// ---------- C3/C4 shared state (pairing-code persistence) ----------
+// Regression coverage for the DO-eviction defect: the expected
+// pairing code must live in DO storage, not isolate memory. A code
+// announced before a wrangler restart (fresh isolate, same persist
+// dir) must still pair after it, and a code burned by a successful
+// pairing must stay burned across a further restart.
+const c3Link = link("c3room");
+const C3_DEVICE_PUBKEY = `c3-device-pubkey-${runId}`;
+const C3_CLIENT_PUBKEY = `c3-client-pubkey-${runId}`;
+const c4Link = link("c4room");
+const C4_DEVICE_PUBKEY = `c4-device-pubkey-${runId}`;
+const C4_CLIENT_PUBKEY = `c4-client-pubkey-${runId}`;
+
 let server = null;
 try {
   server = await startServer();
@@ -552,6 +565,32 @@ try {
     await sleep(300);
   });
 
+  // C3 setup: device announces its code in the hello, then leaves
+  // WITHOUT any client pairing. The code must survive the restart.
+  await runTest("C3.0 setup: hello-announced code, unpaired, before restart", async () => {
+    const d = await connectHello(
+      c3Link,
+      deviceHello(c3Link, { pubkey: C3_DEVICE_PUBKEY, pairing_code: "333333" })
+    );
+    await d.waitWelcome();
+    d.terminate();
+    await sleep(300);
+  });
+
+  // C4 setup: device announces its code via a pairing_code rotation
+  // frame mid-session, then leaves unpaired. Must also survive.
+  await runTest("C4.0 setup: frame-announced code, unpaired, before restart", async () => {
+    const d = await connectHello(
+      c4Link,
+      deviceHello(c4Link, { pubkey: C4_DEVICE_PUBKEY })
+    );
+    await d.waitWelcome();
+    d.send({ type: "pairing_code", code: "444444" });
+    await sleep(650);
+    d.terminate();
+    await sleep(300);
+  });
+
   // ---------- restart for C2 ----------
   await stopServer(server);
   server = null;
@@ -590,6 +629,67 @@ try {
     const w = await c.waitWelcome();
     assert(w.device_online === true, "client welcome device_online != true (device should be online)");
     if (d) d.terminate();
+  });
+
+  // The defect regression: before the fix, the code announced in
+  // C3.0/C4.0 lived only in the previous isolate's memory, so these
+  // pairing attempts were closed with 1008.
+  await runTest("C3.1 hello-announced pairing code survives restart", async () => {
+    const c = await connectHello(
+      c3Link,
+      clientHello(c3Link, { pairing_code: "333333", client_pubkey: C3_CLIENT_PUBKEY })
+    );
+    const w = await c.waitWelcome();
+    assert(w.device_online === false, "client welcome device_online != false (device offline)");
+  });
+
+  await runTest("C4.1 frame-announced pairing code survives restart", async () => {
+    const c = await connectHello(
+      c4Link,
+      clientHello(c4Link, { pairing_code: "444444", client_pubkey: C4_CLIENT_PUBKEY })
+    );
+    const w = await c.waitWelcome();
+    assert(w.device_online === false, "client welcome device_online != false (device offline)");
+  });
+
+  // ---------- second restart: burn persistence ----------
+  await stopServer(server);
+  server = null;
+  console.log("wrangler dev stopped; restarting again with same persist dir");
+  server = await startServer();
+  console.log("wrangler dev ready (phase 3)");
+
+  // C3.1 burned code 333333. If the burn were not persisted, the
+  // restored code would match a re-presented 333333 and trigger a
+  // fresh pairing (pin replacement + pairing_completed). It must not.
+  await runTest("C3.2 burned code stays burned after another restart", async () => {
+    const d = await connectHello(c3Link, deviceHello(c3Link, { pubkey: C3_DEVICE_PUBKEY }));
+    await d.waitWelcome();
+    // Pending pairing from C3.1 (device was offline) is delivered.
+    await d.waitFor(
+      (f) => f.type === "client_key" && f.pubkey === C3_CLIENT_PUBKEY,
+      5000,
+      "client_key from pending C3.1 pairing"
+    );
+    await d.waitFor((f) => f.type === "pairing_completed", 5000, "pending pairing_completed");
+    await sleep(300);
+    const mark = d.frames.length;
+    const cOld = await connectHello(
+      c3Link,
+      clientHello(c3Link, { pairing_code: "333333", client_pubkey: `CX-${runId}` })
+    );
+    const wOld = await cOld.waitWelcome();
+    assert(wOld.device_online === true, "old-code client welcome device_online != true");
+    await sleep(700);
+    const after = d.frames.slice(mark);
+    assert(
+      !after.some((f) => f.type === "pairing_completed"),
+      `burned code produced a pairing_completed: ${JSON.stringify(after)}`
+    );
+    assert(
+      !after.some((f) => f.type === "client_key"),
+      `burned code produced a client_key: ${JSON.stringify(after)}`
+    );
   });
 } catch (e) {
   record("harness", false, String(e && e.message ? e.message : e).slice(0, 800));
