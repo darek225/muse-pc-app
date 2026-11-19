@@ -24,5 +24,6 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -227,6 +227,46 @@ pub enum Msg {
         json: String,
         node_count: u32,
         truncated: bool,
+        snapshot_id: String,
+    },
+    /// Client -> device: act on an element from a prior UIA
+    /// snapshot (Phase 3 input slice). `node` is the pre-order
+    /// index in that snapshot's tree; `action` is one of invoke,
+    /// toggle, expand, collapse, select, set_value, focus.
+    UiaAction {
+        id: String,
+        snapshot_id: String,
+        node: u32,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// Device -> client: a UiaAction completed.
+    UiaActionDone {
+        id: String,
+        action: String,
+    },
+    /// Client -> device: raw input injection (Phase 3 input
+    /// slice). `kind` is click, double_click, right_click, type,
+    /// key, or scroll; only the fields for that kind are set.
+    Input {
+        id: String,
+        kind: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        keys: Option<String>,
+        #[serde(default)]
+        delta: Option<i32>,
+    },
+    /// Device -> client: an Input completed.
+    InputDone {
+        id: String,
+        kind: String,
     },
     /// Client -> device: screenshot of the full virtual desktop,
     /// downscaled to at most max_width pixels wide.
