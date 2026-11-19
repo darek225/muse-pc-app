@@ -12,6 +12,15 @@
 //! mid-job can recover the record via proc_tail; entries carry
 //! started_at / last_output_at / exit_code for stuck detection;
 //! stdin is piped so proc_write can feed interactive procs.
+//!
+//! EOF-gating invariant: a proc entry is NOT marked exited and
+//! ProcDone is NOT sent until BOTH pipe readers have reached EOF
+//! and flushed everything they read into the ring buffer. The
+//! waiter task awaits the readers' JoinHandles after the child
+//! exits / is killed / times out, before finalizing the entry.
+//! This guarantees that once a proc reports exited, its retained
+//! tail is complete, and no ProcOutput frame arrives after
+//! ProcDone.
 
 use crate::protocol::{Msg, ProcEntry};
 use std::collections::{HashMap, VecDeque};
@@ -91,6 +100,7 @@ struct ProcSlot {
     stdin: Mutex<Option<ChildStdin>>,
     ring: Mutex<RingBuffer>,
     last_output_at: Mutex<Option<u64>>,
+    reader_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -115,7 +125,8 @@ fn spawn_pipe_reader<R>(
     id: String,
     proc_id: String,
     slot: Arc<ProcSlot>,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -135,7 +146,7 @@ fn spawn_pipe_reader<R>(
                 },
             );
         }
-    });
+    })
 }
 
 impl ProcRegistry {
@@ -183,19 +194,25 @@ impl ProcRegistry {
             stdin: Mutex::new(child.stdin.take()),
             ring: Mutex::new(RingBuffer::new(RING_MAX_LINES, RING_MAX_BYTES)),
             last_output_at: Mutex::new(None),
+            reader_handles: Mutex::new(Vec::new()),
         });
         self.slots
             .lock()
             .await
             .insert(proc_id.clone(), slot.clone());
         // Reader tasks forward output lines as ProcOutput frames
-        // and retain them in the ring buffer.
+        // and retain them in the ring buffer. Their handles are
+        // stored in the slot BEFORE the waiter is spawned so the
+        // waiter can await EOF drain before finalizing (see the
+        // EOF-gating invariant in the module docs).
+        let mut reader_handles = Vec::new();
         if let Some(pipe) = child.stdout.take() {
-            spawn_pipe_reader(pipe, "stdout", out.clone(), id.clone(), proc_id.clone(), slot.clone());
+            reader_handles.push(spawn_pipe_reader(pipe, "stdout", out.clone(), id.clone(), proc_id.clone(), slot.clone()));
         }
         if let Some(pipe) = child.stderr.take() {
-            spawn_pipe_reader(pipe, "stderr", out.clone(), id.clone(), proc_id.clone(), slot.clone());
+            reader_handles.push(spawn_pipe_reader(pipe, "stderr", out.clone(), id.clone(), proc_id.clone(), slot.clone()));
         }
+        *slot.reader_handles.lock().await = reader_handles;
         // Waiter: owns the child; exit, kill, or timeout ends it.
         // Handlers run after the select futures are dropped, so
         // they may borrow the child again to kill/wait it.
@@ -214,6 +231,15 @@ impl ProcRegistry {
                     (child.wait().await.ok().and_then(|s| s.code()), true)
                 }
             };
+            // EOF gate: the child has exited / been killed, so its
+            // pipes are closed; await both pipe readers reaching
+            // EOF and flushing into the ring buffer before marking
+            // exited or sending ProcDone. A panicked reader must
+            // not hang the waiter, so join errors are ignored.
+            let handles = std::mem::take(&mut *slot_w.reader_handles.lock().await);
+            for handle in handles {
+                let _ = handle.await;
+            }
             *slot_w.done.lock().await = (true, exit_code, timed_out);
             *slot_w.kill_tx.lock().await = None;
             // Close stdin so nothing can write to a dead proc and
@@ -320,7 +346,7 @@ impl ProcRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{RingBuffer, RING_MAX_BYTES, RING_MAX_LINES};
+    use super::{ProcRegistry, RingBuffer, RING_MAX_BYTES, RING_MAX_LINES};
 
     #[test]
     fn ring_line_cap_drop_oldest_boundary() {
@@ -350,6 +376,48 @@ mod tests {
         // exactly 512 lines survive.
         assert_eq!(ring.len(), 512);
         assert_eq!(ring.bytes(), RING_MAX_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exited_tail_is_complete_after_fast_high_volume_proc() {
+        // Invariant: once a proc reports exited, its retained tail
+        // is complete. Before the EOF-gating fix this was racy:
+        // the waiter marked exited as soon as child.wait()
+        // resolved, while the pipe readers were still draining.
+        let registry = ProcRegistry::new();
+        let (tx, mut _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for _ in 0..5 {
+            let proc_id = registry
+                .start(
+                    "test-req".to_string(),
+                    "seq 1 2500".to_string(),
+                    None,
+                    0,
+                    tx.clone(),
+                )
+                .await
+                .expect("proc start");
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let tail = loop {
+                let t = registry
+                    .tail(&proc_id, 5000)
+                    .await
+                    .expect("tail for known proc");
+                if t.status == "exited" {
+                    break t;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "proc {proc_id} did not exit within 15s"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            assert_eq!(tail.lines.len(), 2000);
+            assert_eq!(tail.lines.first().map(|s| s.as_str()), Some("501"));
+            assert_eq!(tail.lines.last().map(|s| s.as_str()), Some("2500"));
+        }
     }
 
     #[test]
