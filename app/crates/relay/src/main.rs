@@ -140,6 +140,8 @@ fn is_request(v: &Value) -> bool {
             | Some("mcp_call")
             | Some("uia_snapshot")
             | Some("screenshot")
+            | Some("uia_action")
+            | Some("input")
             | Some("signed")
     )
 }

@@ -18,6 +18,8 @@ const REQUEST_TYPES = new Set([
   "mcp_call",
   "uia_snapshot",
   "screenshot",
+  "uia_action",
+  "input",
   "signed",
 ]);
 

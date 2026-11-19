@@ -47,6 +47,14 @@ usage: muse-link <subcommand> ...
   mcp-list                 list MCP servers + tools
   mcp-call <server> <tool> <json-args>
   uia [--max-nodes N]      print the device UIA tree (JSON)
+  uia-act <snapshot_id> <node> <action> [value]
+                           act on a UIA snapshot element
+  input click <x> <y>      raw mouse click at screen coords
+  input double_click <x> <y>
+  input right_click <x> <y>
+  input type <text>        type unicode text (cap 4096 chars)
+  input key <combo>        e.g. ctrl+l, win+r, f5
+  input scroll <x> <y> <delta>
   shot [out.png] [--max-width N]
                            save a device screenshot PNG";
 
@@ -483,8 +491,101 @@ async fn main() -> Result<()> {
                     Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
                         print_approval(&approval_id, &capability, &detail);
                     }
-                    Msg::UiaTree { id: i, json, .. } if i == id => {
+                    Msg::UiaTree { id: i, json, snapshot_id, .. } if i == id => {
+                        eprintln!("snapshot_id: {snapshot_id}");
                         println!("{json}");
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "uia-act" => {
+            if args.len() < 4 {
+                anyhow::bail!("usage: muse-link uia-act <snapshot_id> <node> <action> [value]");
+            }
+            let node: u32 = args[2]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("usage: muse-link uia-act <snapshot_id> <node> <action> [value]"))?;
+            let action = args[3].clone();
+            let id = link_core::new_id("uiact");
+            send(&Msg::UiaAction {
+                id: id.clone(),
+                snapshot_id: args[1].clone(),
+                node,
+                action: action.clone(),
+                value: args.get(4).cloned(),
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::UiaActionDone { id: i, action: a } if i == id => {
+                        println!("uia_action {a} ok");
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "input" => {
+            if args.len() < 3 {
+                anyhow::bail!("usage: muse-link input click <x> <y> | input type <text> | input key <combo> | input scroll <x> <y> <delta>");
+            }
+            let kind = args[1].clone();
+            let parse_i32 = |s: &str| -> Result<i32> {
+                s.parse()
+                    .map_err(|_| anyhow::anyhow!("usage: muse-link input {kind} <x> <y> [<delta>]"))
+            };
+            let (x, y, text, keys, delta) = match kind.as_str() {
+                "click" | "double_click" | "right_click" => {
+                    if args.len() < 4 {
+                        anyhow::bail!("usage: muse-link input {kind} <x> <y>");
+                    }
+                    (Some(parse_i32(&args[2])?), Some(parse_i32(&args[3])?), None, None, None)
+                }
+                "type" => (None, None, Some(args[2..].join(" ")), None, None),
+                "key" => (None, None, None, Some(args[2].clone()), None),
+                "scroll" => {
+                    if args.len() < 5 {
+                        anyhow::bail!("usage: muse-link input scroll <x> <y> <delta>");
+                    }
+                    (
+                        Some(parse_i32(&args[2])?),
+                        Some(parse_i32(&args[3])?),
+                        None,
+                        None,
+                        Some(parse_i32(&args[4])?),
+                    )
+                }
+                other => anyhow::bail!("usage: muse-link input click|double_click|right_click|type|key|scroll ... (unknown kind: {other})"),
+            };
+            let id = link_core::new_id("input");
+            send(&Msg::Input {
+                id: id.clone(),
+                kind: kind.clone(),
+                x,
+                y,
+                text,
+                keys,
+                delta,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::InputDone { id: i, kind: k } if i == id => {
+                        println!("input {k} ok");
                         break 0;
                     }
                     Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
