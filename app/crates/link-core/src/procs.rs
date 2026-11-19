@@ -5,24 +5,101 @@
 //! kill requests and the (optional) timeout, then marks the entry
 //! exited. Entries stay in the table after exit so proc_list can
 //! report them until the device restarts.
+//!
+//! Long-job supervision (SPEC_LONG_JOBS.md): every output line is
+//! also retained in a per-proc ring buffer (newest 2000 lines AND
+//! at most 512 KB, drop-oldest) so a client that disconnects
+//! mid-job can recover the record via proc_tail; entries carry
+//! started_at / last_output_at / exit_code for stuck detection;
+//! stdin is piped so proc_write can feed interactive procs.
 
-use crate::protocol::Msg;
-use std::collections::HashMap;
+use crate::protocol::{Msg, ProcEntry};
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
+
+pub const RING_MAX_LINES: usize = 2000;
+pub const RING_MAX_BYTES: usize = 512 * 1024;
+
+/// Bounded line retention: newest `max_lines` lines and at most
+/// `max_bytes` retained bytes, drop-oldest. Byte count is tracked
+/// incrementally (sum of retained line lengths); no unbounded
+/// growth. Factored out of ProcSlot so the cap logic is directly
+/// unit-testable.
+#[derive(Default)]
+pub struct RingBuffer {
+    lines: VecDeque<String>,
+    bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl RingBuffer {
+    pub fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    pub fn push(&mut self, line: String) {
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        while self.lines.len() > self.max_lines || self.bytes > self.max_bytes {
+            match self.lines.pop_front() {
+                Some(old) => self.bytes -= old.len(),
+                None => break,
+            }
+        }
+    }
+
+    /// The newest `max` retained lines, oldest first.
+    pub fn tail(&self, max: usize) -> Vec<String> {
+        let skip = self.lines.len().saturating_sub(max);
+        self.lines.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Snapshot of one proc's retained tail (procs::tail result).
+pub struct TailInfo {
+    pub status: String, // "running" | "exited"
+    pub exit_code: Option<i32>,
+    pub started_at: u64,
+    pub last_output_at: Option<u64>,
+    pub timed_out: bool,
+    pub lines: Vec<String>,
+}
 
 struct ProcSlot {
     cmd: String,
-    done: Mutex<(bool, Option<i32>)>,
+    started_at: u64,
+    done: Mutex<(bool, Option<i32>, bool)>, // (exited, exit_code, timed_out)
     kill_tx: Mutex<Option<oneshot::Sender<()>>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    ring: Mutex<RingBuffer>,
+    last_output_at: Mutex<Option<u64>>,
 }
 
 #[derive(Default)]
 pub struct ProcRegistry {
     slots: Mutex<HashMap<String, Arc<ProcSlot>>>,
+}
+
+fn now_ms_u64() -> u64 {
+    crate::now_ms() as u64
 }
 
 fn send(out: &mpsc::UnboundedSender<String>, msg: &Msg) {
@@ -37,12 +114,17 @@ fn spawn_pipe_reader<R>(
     out: mpsc::UnboundedSender<String>,
     id: String,
     proc_id: String,
+    slot: Arc<ProcSlot>,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let mut lines = BufReader::new(pipe).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            // Retain for proc_tail replay + stuck detection, in
+            // addition to the live ProcOutput forward below.
+            slot.ring.lock().await.push(line.clone());
+            *slot.last_output_at.lock().await = Some(now_ms_u64());
             send(
                 &out,
                 &Msg::ProcOutput {
@@ -82,7 +164,7 @@ impl ProcRegistry {
             c
         };
         builder
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
@@ -95,19 +177,24 @@ impl ProcRegistry {
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let slot = Arc::new(ProcSlot {
             cmd: cmd.clone(),
-            done: Mutex::new((false, None)),
+            started_at: now_ms_u64(),
+            done: Mutex::new((false, None, false)),
             kill_tx: Mutex::new(Some(kill_tx)),
+            stdin: Mutex::new(child.stdin.take()),
+            ring: Mutex::new(RingBuffer::new(RING_MAX_LINES, RING_MAX_BYTES)),
+            last_output_at: Mutex::new(None),
         });
         self.slots
             .lock()
             .await
             .insert(proc_id.clone(), slot.clone());
-        // Reader tasks forward output lines as ProcOutput frames.
+        // Reader tasks forward output lines as ProcOutput frames
+        // and retain them in the ring buffer.
         if let Some(pipe) = child.stdout.take() {
-            spawn_pipe_reader(pipe, "stdout", out.clone(), id.clone(), proc_id.clone());
+            spawn_pipe_reader(pipe, "stdout", out.clone(), id.clone(), proc_id.clone(), slot.clone());
         }
         if let Some(pipe) = child.stderr.take() {
-            spawn_pipe_reader(pipe, "stderr", out.clone(), id.clone(), proc_id.clone());
+            spawn_pipe_reader(pipe, "stderr", out.clone(), id.clone(), proc_id.clone(), slot.clone());
         }
         // Waiter: owns the child; exit, kill, or timeout ends it.
         // Handlers run after the select futures are dropped, so
@@ -127,8 +214,11 @@ impl ProcRegistry {
                     (child.wait().await.ok().and_then(|s| s.code()), true)
                 }
             };
-            *slot_w.done.lock().await = (true, exit_code);
+            *slot_w.done.lock().await = (true, exit_code, timed_out);
             *slot_w.kill_tx.lock().await = None;
+            // Close stdin so nothing can write to a dead proc and
+            // any child blocked on stdin EOF semantics is released.
+            *slot_w.stdin.lock().await = None;
             send(
                 &out,
                 &Msg::ProcDone {
@@ -142,20 +232,71 @@ impl ProcRegistry {
         Ok(proc_id)
     }
 
-    pub async fn list(&self) -> Vec<String> {
+    pub async fn list(&self) -> Vec<ProcEntry> {
         let slots = self.slots.lock().await;
         let mut out = Vec::new();
         for (pid, slot) in slots.iter() {
-            let (done, code) = *slot.done.lock().await;
-            let status = if done {
-                format!("exited({})", code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()))
-            } else {
-                "running".to_string()
-            };
-            out.push(format!("{pid} {status} {}", slot.cmd));
+            let (done, code, timed_out) = *slot.done.lock().await;
+            out.push(ProcEntry {
+                proc_id: pid.clone(),
+                cmd: slot.cmd.clone(),
+                status: if done { "exited".into() } else { "running".into() },
+                exit_code: if done { code } else { None },
+                started_at: slot.started_at,
+                last_output_at: *slot.last_output_at.lock().await,
+                timed_out,
+            });
         }
-        out.sort();
+        out.sort_by(|a, b| a.proc_id.cmp(&b.proc_id));
         out
+    }
+
+    /// Retained tail for `proc_id`: status, exit code, timestamps
+    /// and the newest `max_lines` retained lines. None if the
+    /// device has no entry for proc_id.
+    pub async fn tail(&self, proc_id: &str, max_lines: u32) -> Option<TailInfo> {
+        let slot = {
+            let slots = self.slots.lock().await;
+            slots.get(proc_id).cloned()
+        }?;
+        let (done, code, timed_out) = *slot.done.lock().await;
+        let last_output_at = *slot.last_output_at.lock().await;
+        let lines = slot.ring.lock().await.tail(max_lines as usize);
+        Some(TailInfo {
+            status: if done { "exited".into() } else { "running".into() },
+            exit_code: if done { code } else { None },
+            started_at: slot.started_at,
+            last_output_at,
+            timed_out,
+            lines,
+        })
+    }
+
+    /// Write `data` to the proc's stdin and flush. Returns the
+    /// byte count written; errors if the proc is unknown or has
+    /// already exited / its stdin is closed.
+    pub async fn write(&self, proc_id: &str, data: &str) -> Result<usize, String> {
+        let slot = {
+            let slots = self.slots.lock().await;
+            slots.get(proc_id).cloned()
+        }
+        .ok_or_else(|| format!("unknown proc: {proc_id}"))?;
+        if slot.done.lock().await.0 {
+            return Err(format!("proc already exited: {proc_id}"));
+        }
+        let mut stdin_guard = slot.stdin.lock().await;
+        let stdin = stdin_guard
+            .as_mut()
+            .ok_or_else(|| format!("proc stdin closed: {proc_id}"))?;
+        stdin
+            .write_all(data.as_bytes())
+            .await
+            .map_err(|e| format!("stdin write failed: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("stdin flush failed: {e}"))?;
+        Ok(data.len())
     }
 
     pub async fn kill(&self, proc_id: &str) -> bool {
@@ -174,5 +315,50 @@ impl ProcRegistry {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RingBuffer, RING_MAX_BYTES, RING_MAX_LINES};
+
+    #[test]
+    fn ring_line_cap_drop_oldest_boundary() {
+        let mut ring = RingBuffer::new(RING_MAX_LINES, RING_MAX_BYTES);
+        for n in 1..=2500 {
+            ring.push(n.to_string());
+        }
+        assert_eq!(ring.len(), 2000);
+        let all = ring.tail(usize::MAX);
+        assert_eq!(all.len(), 2000);
+        assert_eq!(all.first().map(|s| s.as_str()), Some("501"));
+        assert_eq!(all.last().map(|s| s.as_str()), Some("2500"));
+        // tail(n) returns the newest n, oldest first.
+        let last3 = ring.tail(3);
+        assert_eq!(last3, vec!["2498".to_string(), "2499".into(), "2500".into()]);
+    }
+
+    #[test]
+    fn ring_byte_cap_bounds_retention() {
+        let mut ring = RingBuffer::new(RING_MAX_LINES, RING_MAX_BYTES);
+        let line = "x".repeat(1024);
+        for _ in 0..600 {
+            ring.push(line.clone());
+        }
+        assert!(ring.bytes() <= RING_MAX_BYTES, "bytes={}", ring.bytes());
+        // 600 KiB pushed through a 512 KiB cap of 1 KiB lines:
+        // exactly 512 lines survive.
+        assert_eq!(ring.len(), 512);
+        assert_eq!(ring.bytes(), RING_MAX_BYTES);
+    }
+
+    #[test]
+    fn ring_byte_cap_drop_oldest_order() {
+        let mut ring = RingBuffer::new(2000, 10);
+        ring.push("aaaa".to_string()); // 4 bytes
+        ring.push("bbbb".to_string()); // 8 total
+        ring.push("cccc".to_string()); // 12 > 10 -> drop "aaaa"
+        assert_eq!(ring.tail(usize::MAX), vec!["bbbb".to_string(), "cccc".into()]);
+        assert_eq!(ring.bytes(), 8);
     }
 }

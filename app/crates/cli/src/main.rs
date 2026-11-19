@@ -11,6 +11,11 @@
 //!   muse-link proc-start <cmd...>  start a tracked long-lived proc
 //!   muse-link proc-list            list tracked procs
 //!   muse-link proc-kill <proc_id>  kill a tracked proc
+//!   muse-link proc list|start|kill same as the flat proc-* commands
+//!   muse-link proc tail <proc_id> [lines]
+//!                                  print a proc's retained output tail
+//!   muse-link proc write <proc_id> <text>
+//!                                  write a line to a proc's stdin
 //!   muse-link mcp-list             list MCP servers + tools
 //!   muse-link mcp-call <server> <tool> <json-args>
 //!   muse-link uia [--max-nodes N]  print the device UIA tree (JSON)
@@ -44,6 +49,13 @@ usage: muse-link <subcommand> ...
   proc-start <cmd...>      start a tracked long-lived proc
   proc-list                list tracked procs
   proc-kill <proc_id>      kill a tracked proc
+  proc list                same as proc-list (metadata incl.)
+  proc start <cmd...>      same as proc-start
+  proc kill <proc_id>      same as proc-kill
+  proc tail <proc_id> [lines]
+                           print retained tail + status metadata
+  proc write <proc_id> <text>
+                           write a line to the proc's stdin
   mcp-list                 list MCP servers + tools
   mcp-call <server> <tool> <json-args>
   uia [--max-nodes N]      print the device UIA tree (JSON)
@@ -78,6 +90,26 @@ async fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    // `proc` group: normalize to the flat proc-* commands so both
+    // spellings share one handler (SPEC_LONG_JOBS.md CLI section).
+    let args: Vec<String> = if args[0] == "proc" {
+        if args.len() < 2 {
+            anyhow::bail!("usage: muse-link proc list|start|kill|tail|write ...");
+        }
+        let flat = match args[1].as_str() {
+            "list" => "proc-list",
+            "start" => "proc-start",
+            "kill" => "proc-kill",
+            "tail" => "proc-tail",
+            "write" => "proc-write",
+            other => anyhow::bail!("unknown proc subcommand: {other}"),
+        };
+        let mut v = vec![flat.to_string()];
+        v.extend(args[2..].iter().cloned());
+        v
+    } else {
+        args
+    };
     let relay_url = env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787");
     let link_id = env_or("MUSE_LINK_ID", "dev-link");
     let token = env_or("MUSE_LINK_TOKEN", "dev-token");
@@ -377,7 +409,18 @@ async fn main() -> Result<()> {
                 match recv!() {
                     Msg::ProcEntries { id: i, entries } if i == id => {
                         for e in entries {
-                            println!("{e}");
+                            let exit = e
+                                .exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "none".into());
+                            let last = e
+                                .last_output_at
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| "none".into());
+                            println!(
+                                "{} {} started_at={} last_output_at={} exit_code={} timed_out={} {}",
+                                e.proc_id, e.status, e.started_at, last, exit, e.timed_out, e.cmd
+                            );
                         }
                         break 0;
                     }
@@ -402,6 +445,85 @@ async fn main() -> Result<()> {
                     }
                     Msg::ProcKilled { id: i, proc_id, ok } if i == id => {
                         println!("proc_kill {proc_id} ok={ok}");
+                        break if ok { 0 } else { 1 };
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "proc-tail" => {
+            if args.len() < 2 {
+                anyhow::bail!("usage: muse-link proc tail <proc_id> [lines]");
+            }
+            let lines: u32 = if args.len() >= 3 {
+                args[2]
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("usage: muse-link proc tail <proc_id> [lines]"))?
+            } else {
+                200
+            };
+            let id = link_core::new_id("proctail");
+            send(&Msg::ProcTail {
+                id: id.clone(),
+                proc_id: args[1].clone(),
+                lines,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcTailResult { id: i, proc_id, found, status, exit_code, started_at, last_output_at, lines } if i == id => {
+                        let fmt_opt = |v: Option<u64>| {
+                            v.map(|t| t.to_string()).unwrap_or_else(|| "none".into())
+                        };
+                        let exit = exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "none".into());
+                        println!(
+                            "proc_tail {proc_id} found={found} status={status} exit_code={exit} started_at={} last_output_at={}",
+                            fmt_opt(started_at),
+                            fmt_opt(last_output_at)
+                        );
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        break if found { 0 } else { 1 };
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "proc-write" => {
+            if args.len() < 3 {
+                anyhow::bail!("usage: muse-link proc write <proc_id> <text>");
+            }
+            // A trailing newline makes the write a complete line,
+            // which is what line-oriented procs (cat, shells,
+            // REPLs) consume.
+            let mut data = args[2..].join(" ");
+            data.push('\n');
+            let id = link_core::new_id("procwrite");
+            send(&Msg::ProcWrite {
+                id: id.clone(),
+                proc_id: args[1].clone(),
+                data,
+            });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcWritten { id: i, proc_id, ok, bytes } if i == id => {
+                        println!("proc_write {proc_id} ok={ok} bytes={bytes}");
                         break if ok { 0 } else { 1 };
                     }
                     Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {

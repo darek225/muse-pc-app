@@ -14,6 +14,8 @@ const REQUEST_TYPES = new Set([
   "proc_start",
   "proc_list",
   "proc_kill",
+  "proc_tail",
+  "proc_write",
   "mcp_list",
   "mcp_call",
   "uia_snapshot",

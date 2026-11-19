@@ -136,6 +136,8 @@ fn is_request(v: &Value) -> bool {
             | Some("proc_start")
             | Some("proc_list")
             | Some("proc_kill")
+            | Some("proc_tail")
+            | Some("proc_write")
             | Some("mcp_list")
             | Some("mcp_call")
             | Some("uia_snapshot")
