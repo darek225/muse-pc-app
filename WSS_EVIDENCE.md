@@ -150,3 +150,40 @@ Verbatim conclusion:
 ```
 Run id: 44569211595
 Conclusion: SUCCESS
+
+## Coordinator independent verification (2026-11-19)
+
+Re-run by the coordinator against its own desktop-excluded scratch
+build of the branch tip (~/workspace/.tmp-build/wss-verify-copy),
+not the worker's binaries:
+
+- Fix diff read line-by-line: exactly the prescribed change
+  (lib.rs Once-guarded ensure_crypto_provider installing the ring
+  provider; one call in device.rs serve_once, one in cli/main.rs;
+  rustls 0.23 ring/std/tls12 in link-core Cargo.toml; Cargo.lock
+  +2 lines). 5 files, +23 lines, no protocol changes.
+- Offline scratch build: exit 0. `cargo test -p link-core`: 11
+  passed, 0 failed.
+- W1 live suite (run_tests_wss.sh) against the production relay
+  wss://muse-pc-relay.darekanderson.workers.dev: PASS=5 FAIL=0,
+  signed exec returned the run's WSS_OK marker, panic flag 0.
+  (The coordinator's first attempt scored PASS=1 FAIL=4 because
+  its scratch copy nested the app dir one level deeper and BIN
+  pointed at a nonexistent target dir; harness setup error, fixed
+  by pointing BIN at wss-verify-copy/app/target/debug, re-run
+  above is the valid one.)
+- Regressions (BIN=wss-verify-copy build, MUSE_LINK_ID=dev-link):
+  Phase 3 PASS=30 FAIL=0; input PASS=13 FAIL=0; jobs PASS=4
+  FAIL=0.
+- CF suite: PASS=14 FAIL=0. Note: node_modules was absent in the
+  worktree cloud-relay on the coordinator's first attempt (the
+  worker's npm run evidently happened in another copy); the
+  coordinator ran a fresh `npm install` in the worktree and then
+  `npm test` for the result above.
+- Windows CI: run 44569211595 verified via `gh run view`:
+  completed, conclusion success, headSha fbb8f59 (the fix commit;
+  the evidence commits after it are docs-only repo-root markdown
+  with no separate CI run).
+
+Final criteria: W1 PASS, Phase 3 PASS, input PASS, jobs PASS,
+CF PASS, cargo test PASS, scratch build PASS, Windows CI PASS.
