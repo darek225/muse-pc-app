@@ -48,3 +48,27 @@ Deviations / design choices flagged:
   CLI proc-list output changed from `exited(N)` text to
   `exited started_at=... last_output_at=... exit_code=...` fields;
   each line still starts with the bare proc_id.
+
+## Coordinator independent verification (2026-11-18/19)
+
+Re-run by the coordinator against its own desktop-excluded scratch
+build of the branch tip (~/workspace/.tmp-build/jobs-eval), not the
+worker's binaries:
+
+- Offline scratch build: exit 0. `cargo test -p link-core`: 10
+  passed, 0 failed.
+- Jobs suite (run_tests_jobs.sh): PASS=4 FAIL=0 (J1-J4).
+- Phase 3 regression suite: PASS=30 FAIL=0. Input suite: PASS=13
+  FAIL=0. Both with MUSE_LINK_ID=dev-link.
+- CF suite (cloud-relay, `npm test` vs wrangler dev): PASS=14
+  FAIL=0 — includes the relay restart/persistence checks with
+  proc_tail/proc_write in REQUEST_TYPES.
+- Windows CI: run 44457951532 on tip c9ee1e3, completed SUCCESS.
+- Diff spot-checks by the coordinator: proc_write audit detail is
+  exactly `{proc_id} bytes={n}` in device.rs; "proc_tail" and
+  "proc_write" added to is_request() in the Rust relay and to
+  REQUEST_TYPES in cloud-relay/src/index.ts; no other relay
+  changes.
+
+Final criteria: J1 PASS, J2 PASS, J3 PASS, J4 PASS, J5 PASS
+(build + all suites + Windows CI), J6 DEFERRED (parent, on-PC).
