@@ -72,3 +72,69 @@ worker's binaries:
 
 Final criteria: J1 PASS, J2 PASS, J3 PASS, J4 PASS, J5 PASS
 (build + all suites + Windows CI), J6 DEFERRED (parent, on-PC).
+
+## Fix addendum: EOF-gated ProcDone (J4 flake)
+
+Defect: in `app/crates/link-core/src/procs.rs` the waiter task set
+`slot.done` and sent `Msg::ProcDone` as soon as `child.wait()`
+resolved, while the two `spawn_pipe_reader` tasks drained the
+child's pipes into the per-proc ring buffer independently with no
+EOF coordination. A `proc_tail` served in that window returned a
+partial tail. Reproduction (parent, pre-fix): `seq 1 2500` -> tail
+returned 1621 lines, first=1, last=1621 instead of the complete
+2000 / 501 / 2500. ProcOutput frames could also arrive after
+ProcDone.
+
+Mechanism (fix commit cbef086): JoinHandle EOF gating.
+`spawn_pipe_reader` now returns the spawned task's
+`tokio::task::JoinHandle<()>`; `ProcSlot` gained
+`reader_handles: Mutex<Vec<JoinHandle<()>>>` (empty at slot
+creation). `start()` creates the slot first, spawns the readers
+passing `slot.clone()`, collects the handles and stores them into
+`slot.reader_handles` BEFORE spawning the waiter. The waiter,
+after its exit / kill / timeout select resolves, takes the
+handles out of the slot (`std::mem::take` on the locked vec) and
+awaits each one, ignoring join errors (a panicked reader cannot
+hang the waiter); ONLY THEN does it set `slot.done`, clear
+kill_tx, close stdin, and send ProcDone (finalize order otherwise
+unchanged). Kill/timeout still terminate: the child is killed
+first in those select arms, its pipes close, readers EOF, handles
+resolve; no timeouts were added to the handle awaits. The module
+doc comment now states the EOF-gating invariant: a proc entry is
+not marked exited and ProcDone is not sent until both pipe
+readers have reached EOF and flushed everything they read into
+the ring buffer. No protocol changes; ring caps (2000 lines /
+512 KB) and retention semantics unchanged.
+
+New unit test: `exited_tail_is_complete_after_fast_high_volume_proc`
+(`#[cfg(unix)]`, `#[tokio::test]`, in procs.rs's test module).
+It loops 5 times: start `seq 1 2500` on a fresh ProcRegistry,
+poll `registry.tail(&proc_id, 5000)` until status == "exited"
+(15 s deadline), then assert lines.len() == 2000, first == "501",
+last == "2500". Racy before the fix, deterministic after.
+
+Stress: `~/workspace/.tmp-build/phase3-assets/run_tests_jobs_stress.sh`
+(stack dir /tmp/jobs-stress, port 9402, BIN defaulting to the fix
+build). Stack started once, paired once; 10 iterations of
+proc-start `seq 1 2500`, wait for the starter CLI to exit (the
+client's ProcDone receipt), then IMMEDIATELY `proc tail <id> 5000`
+with the same assertions. Result: J4-STRESS: 10/10; every run
+reported tail lines 2000, first 501, last 2500.
+
+Gate results (fix build, desktop-excluded offline scratch copy
+~/workspace/.tmp-build/jobs-fix-copy, BIN=~/workspace/.tmp-build/jobs-fix-copy/target/debug,
+MUSE_LINK_ID=dev-link for all live suites):
+
+- Scratch build `cargo build --offline`: exit 0.
+- `cargo test -p link-core --offline` (in the scratch copy):
+  11 passed, 0 failed (10 prior + the new EOF test).
+- Jobs suite (run_tests_jobs.sh): PASS=4 FAIL=0.
+- Jobs stress (run_tests_jobs_stress.sh): J4-STRESS: 10/10.
+- Phase 3 suite (run_tests_phase3_fix.sh, a copy of
+  run_tests_phase3_regress.sh whose ONLY change is the BIN line
+  pointed at the fix build): PASS=30 FAIL=0.
+- Input suite (run_tests_input.sh): PASS=13 FAIL=0.
+- CF suite (cloud-relay, `npm test`): PASS=14 FAIL=0.
+- Windows CI: run 44462750614 on tip cbef086 (triggered via
+  `gh workflow run build-windows.yml` after no push-triggered run
+  appeared), completed SUCCESS.
