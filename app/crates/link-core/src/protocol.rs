@@ -227,6 +227,65 @@ pub enum Msg {
         json: String,
         node_count: u32,
         truncated: bool,
+        snapshot_id: String,
+    },
+    /// Client -> device: act on an element from a prior UIA
+    /// snapshot (Phase 3 input slice). `node` is the pre-order
+    /// index in that snapshot's tree; `action` is one of invoke,
+    /// toggle, expand, collapse, select, set_value, focus.
+    UiaAction {
+        id: String,
+        snapshot_id: String,
+        node: u32,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// Device -> client: a UiaAction completed.
+    UiaActionDone {
+        id: String,
+        action: String,
+    },
+    /// Client -> device: raw input injection (Phase 3 input
+    /// slice). `kind` is click, double_click, right_click, type,
+    /// key, or scroll; only the fields for that kind are set.
+    Input {
+        id: String,
+        kind: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        keys: Option<String>,
+        #[serde(default)]
+        delta: Option<i32>,
+    },
+    /// Device -> client: an Input completed.
+    InputDone {
+        id: String,
+        kind: String,
+    },
+    /// Client -> device: a batch of input/uia steps executed
+    /// sequentially on the device under ONE approval (latency
+    /// amendment to SPEC_GUI_INPUT.md). Steps stop at the first
+    /// error; see BatchStep.
+    InputBatch {
+        id: String,
+        steps: Vec<BatchStep>,
+    },
+    /// Device -> client: batch outcome. `results` holds one entry
+    /// per EXECUTED step (execution stops after the failing one);
+    /// `failed_index`/`error` name the failing step when any.
+    InputBatchDone {
+        id: String,
+        results: Vec<StepResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Client -> device: screenshot of the full virtual desktop,
     /// downscaled to at most max_width pixels wide.
@@ -243,6 +302,37 @@ pub enum Msg {
         width: u32,
         height: u32,
     },
+}
+
+/// One step of an InputBatch, discriminated by `kind` in JSON.
+/// The click/type/key/scroll shapes mirror the single `input`
+/// request bodies; `wait` and `uia_action` are batch-only kinds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BatchStep {
+    Click { x: i32, y: i32 },
+    DoubleClick { x: i32, y: i32 },
+    RightClick { x: i32, y: i32 },
+    Type { text: String },
+    Key { keys: String },
+    Scroll { x: i32, y: i32, delta: i32 },
+    Wait { ms: u64 },
+    UiaAction {
+        snapshot_id: String,
+        node: u32,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+}
+
+/// Per-step outcome inside InputBatchDone: `{"ok":true}` or
+/// `{"ok":false,"error":"..."}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A user's decision on an approval request.
