@@ -195,7 +195,6 @@ impl TreeControl {
 /// root-only kill behaviour rather than failing to start).
 #[cfg(windows)]
 fn create_job_for_child(child: &tokio::process::Child) -> Option<isize> {
-    use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
@@ -216,7 +215,7 @@ fn create_job_for_child(child: &tokio::process::Child) -> Option<isize> {
         {
             return None;
         }
-        let proc_handle = HANDLE(child.as_raw_handle());
+        let proc_handle = HANDLE(child.raw_handle());
         if AssignProcessToJobObject(job, proc_handle).is_err() {
             return None;
         }
