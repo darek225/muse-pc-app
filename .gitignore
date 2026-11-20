@@ -4,3 +4,10 @@ app/ui/dist/
 app/dev-data/
 app/.cargo/
 .DS_Store
+# Secrets and test scratch: never commit key material, relay
+# state, or suite temp output (see RECOVERY.md).
+*.key
+relay-state.json
+tests/protocol/tmp/
+tests/protocol/*.log
+cloud-relay/node_modules/
