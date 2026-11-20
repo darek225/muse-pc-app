@@ -58,7 +58,11 @@ usage: muse-link <subcommand> ...
                            write a line to the proc's stdin
   mcp-list                 list MCP servers + tools
   mcp-call <server> <tool> <json-args>
-  uia [--max-nodes N]      print the device UIA tree (JSON)
+  uia [--max-nodes N] [--window <selector>]
+                           print the device UIA tree (JSON)
+  windows                  list device top-level windows
+  window-raise <selector>  raise a window to foreground
+                           <selector>: handle number | proc:<name> | title:<substr>
   uia-act <snapshot_id> <node> <action> [value]
                            act on a UIA snapshot element
   input click <x> <y>      raw mouse click at screen coords
@@ -73,6 +77,19 @@ usage: muse-link <subcommand> ...
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
+}
+
+fn parse_selector(s: &str) -> link_core::protocol::WindowSelector {
+    if let Some(rest) = s.strip_prefix("proc:") {
+        link_core::protocol::WindowSelector { handle: None, process: Some(rest.to_string()), title_contains: None }
+    } else if let Some(rest) = s.strip_prefix("title:") {
+        link_core::protocol::WindowSelector { handle: None, process: None, title_contains: Some(rest.to_string()) }
+    } else if let Ok(h) = s.parse::<i64>() {
+        link_core::protocol::WindowSelector { handle: Some(h), process: None, title_contains: None }
+    } else {
+        // Bare non-numeric treated as title substring for convenience
+        link_core::protocol::WindowSelector { handle: None, process: None, title_contains: Some(s.to_string()) }
+    }
 }
 
 fn print_approval(approval_id: &str, capability: &str, detail: &str) {
@@ -594,21 +611,76 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        "windows" => {
+            let id = link_core::new_id("winlist");
+            send(&Msg::WindowList { id: id.clone() });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::WindowListResult { id: i, windows } if i == id => {
+                        for w in windows {
+                            let mut flags = Vec::new();
+                            if w.foreground { flags.push("foreground"); }
+                            if w.visible { flags.push("visible"); }
+                            if w.minimized { flags.push("minimized"); }
+                            println!("{} [{}] {} {}", w.handle, flags.join(","), w.process, w.title);
+                        }
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "window-raise" => {
+            if args.len() < 2 {
+                anyhow::bail!("usage: muse-link window-raise <selector>");
+            }
+            let selector = parse_selector(&args[1..].join(" "));
+            let id = link_core::new_id("winraise");
+            send(&Msg::WindowRaise { id: id.clone(), selector });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::WindowRaised { id: i, handle, title, process } if i == id => {
+                        println!("window_raised {handle} \"{title}\" ({process})");
+                        break 0;
+                    }
+                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
+                        eprintln!("error: {message}");
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
         "uia" => {
             let mut max_nodes: Option<u32> = None;
+            let mut window: Option<link_core::protocol::WindowSelector> = None;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--max-nodes" && i + 1 < args.len() {
                     max_nodes = args[i + 1].parse().ok();
                     i += 2;
+                } else if args[i] == "--window" && i + 1 < args.len() {
+                    window = Some(parse_selector(&args[i + 1]));
+                    i += 2;
                 } else {
-                    anyhow::bail!("usage: muse-link uia [--max-nodes N]");
+                    anyhow::bail!("usage: muse-link uia [--max-nodes N] [--window <selector>]");
                 }
             }
             let id = link_core::new_id("uia");
             send(&Msg::UiaSnapshot {
                 id: id.clone(),
                 max_nodes,
+                window,
             });
             loop {
                 match recv!() {

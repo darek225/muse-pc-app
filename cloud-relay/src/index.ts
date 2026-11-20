@@ -23,6 +23,8 @@ const REQUEST_TYPES = new Set([
   "uia_action",
   "input",
   "input_batch",
+  "window_list",
+  "window_raise",
   "signed",
 ]);
 

@@ -811,11 +811,25 @@ impl Device {
                     dev.mcp_call_task(id, server, tool, args, out).await;
                 });
             }
-            Msg::UiaSnapshot { id, max_nodes } => {
+            Msg::UiaSnapshot { id, max_nodes, window } => {
                 let dev = self.clone();
                 let out = out.clone();
                 tokio::spawn(async move {
-                    dev.uia_task(id, max_nodes, out).await;
+                    dev.uia_task(id, max_nodes, window, out).await;
+                });
+            }
+            Msg::WindowList { id } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.window_list_task(id, out).await;
+                });
+            }
+            Msg::WindowRaise { id, selector } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.window_raise_task(id, selector, out).await;
                 });
             }
             Msg::Screenshot { id, max_width } => {
@@ -1241,10 +1255,94 @@ impl Device {
         }
     }
 
+    async fn window_list_task(
+        self: Arc<Self>,
+        id: String,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, "window_list", &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::gui::window_list().await {
+            Ok(windows) => {
+                let _ = self
+                    .audit
+                    .record("client", "window_list", &format!("count={}", windows.len()))
+                    .await;
+                send(&out, &Msg::WindowListResult { id, windows });
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=window_list msg={e}"))
+                    .await;
+                send(&out, &Msg::Error { id: Some(id), message: e });
+            }
+        }
+    }
+
+    async fn window_raise_task(
+        self: Arc<Self>,
+        id: String,
+        selector: crate::protocol::WindowSelector,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Detail needs title/process: resolve via window_list when
+        // possible (on non-Windows this errors, so detail falls
+        // back to selector descriptors only).
+        // Approval detail is descriptors only, built from the
+        // selector (ask-ordering: no window listing before the
+        // gate). After approval, the raise result supplies the
+        // full title/process for the audit record below.
+        let detail = if let Some(h) = selector.handle {
+            format!("window_raise handle {h}")
+        } else if let Some(p) = &selector.process {
+            format!("window_raise \"\" ({p})")
+        } else if let Some(t) = &selector.title_contains {
+            format!("window_raise \"{t}\" ()")
+        } else {
+            "window_raise".to_string()
+        };
+        if let Err(reason) = self
+            .gate_approval(Capability::Gui, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::gui::window_raise(selector).await {
+            Ok(info) => {
+                let audit_detail = format!("window_raise \"{}\" ({})", info.title, info.process);
+                let _ = self.audit.record("client", "window_raise", &audit_detail).await;
+                send(
+                    &out,
+                    &Msg::WindowRaised {
+                        id,
+                        handle: info.handle,
+                        title: info.title,
+                        process: info.process,
+                    },
+                );
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record("device", "gui_error", &format!("kind=window_raise msg={e}"))
+                    .await;
+                send(&out, &Msg::Error { id: Some(id), message: e });
+            }
+        }
+    }
+
     async fn uia_task(
         self: Arc<Self>,
         id: String,
         max_nodes: Option<u32>,
+        window: Option<crate::protocol::WindowSelector>,
         out: mpsc::UnboundedSender<String>,
     ) {
         if let Err(reason) = self
@@ -1254,7 +1352,7 @@ impl Device {
             self.refuse(&out, &id, reason).await;
             return;
         }
-        match crate::gui::uia_snapshot(max_nodes).await {
+        match crate::gui::uia_snapshot(max_nodes, window).await {
             Ok(outcome) => {
                 // Audit records counts only, never tree content
                 // (SPEC_PHASE3_GUI.md, criterion P4).
@@ -1589,6 +1687,8 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::UiaAction { .. }
             | Msg::Input { .. }
             | Msg::InputBatch { .. }
+            | Msg::WindowList { .. }
+            | Msg::WindowRaise { .. }
     )
 }
 
@@ -1610,6 +1710,8 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::Screenshot { id, .. }
         | Msg::UiaAction { id, .. }
         | Msg::Input { id, .. }
+        | Msg::WindowList { id }
+        | Msg::WindowRaise { id, .. }
         | Msg::InputBatch { id, .. } => Some(id),
         _ => None,
     }
@@ -1663,6 +1765,10 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::InputDone { .. } => "input_done",
         Msg::InputBatch { .. } => "input_batch",
         Msg::InputBatchDone { .. } => "input_batch_done",
+        Msg::WindowList { .. } => "window_list",
+        Msg::WindowListResult { .. } => "window_list_result",
+        Msg::WindowRaise { .. } => "window_raise",
+        Msg::WindowRaised { .. } => "window_raised",
         Msg::Signed { .. } => "signed",
         Msg::ClientKey { .. } => "client_key",
         Msg::PairingCompleted => "pairing_completed",

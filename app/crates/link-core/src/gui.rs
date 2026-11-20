@@ -63,10 +63,65 @@ pub struct ShotOutcome {
     pub height: u32,
 }
 
-pub async fn uia_snapshot(max_nodes: Option<u32>) -> Result<UiaOutcome, String> {
+pub fn match_window_selector<'a>(
+    windows: &'a [crate::protocol::WindowInfo],
+    selector: &crate::protocol::WindowSelector,
+) -> Result<&'a crate::protocol::WindowInfo, String> {
+    if let Some(h) = selector.handle {
+        return windows
+            .iter()
+            .find(|w| w.handle == h)
+            .ok_or_else(|| "window_not_found".to_string());
+    }
+    if let Some(p) = &selector.process {
+        if !p.is_empty() {
+            return windows
+                .iter()
+                .find(|w| w.process.eq_ignore_ascii_case(p))
+                .ok_or_else(|| "window_not_found".to_string());
+        }
+    }
+    if let Some(t) = &selector.title_contains {
+        if !t.is_empty() {
+            let needle = t.to_lowercase();
+            return windows
+                .iter()
+                .find(|w| w.title.to_lowercase().contains(&needle))
+                .ok_or_else(|| "window_not_found".to_string());
+        }
+    }
+    Err("window_not_found".to_string())
+}
+
+pub fn raise_outcome(target_handle: i64, foreground_handle: i64) -> Result<(), String> {
+    if target_handle == foreground_handle && target_handle != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "raise_refused: foreground is {foreground_handle}, target was {target_handle}"
+        ))
+    }
+}
+
+pub async fn window_list() -> Result<Vec<crate::protocol::WindowInfo>, String> {
+    imp::window_list().await
+}
+
+pub async fn window_raise(
+    selector: crate::protocol::WindowSelector,
+) -> Result<crate::protocol::WindowInfo, String> {
+    // On non-Windows, return UNSUPPORTED before selector matching
+    // so Linux contract matches other GUI ops.
+    imp::window_raise(selector).await
+}
+
+pub async fn uia_snapshot(
+    max_nodes: Option<u32>,
+    window: Option<crate::protocol::WindowSelector>,
+) -> Result<UiaOutcome, String> {
     let cap = max_nodes.filter(|n| *n > 0).unwrap_or(DEFAULT_MAX_NODES);
     let snapshot_id = crate::new_id("snap");
-    let imp_out = imp::uia_snapshot(cap, &snapshot_id).await?;
+    let imp_out = imp::uia_snapshot(cap, &snapshot_id, window).await?;
     // Cache the descriptors so uia_action approvals can name the
     // target; drop the live elements of any evicted snapshot.
     let evicted = {
@@ -617,7 +672,21 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 mod imp {
     use super::{ImpSnapshot, ShotOutcome, ValidatedInput, UNSUPPORTED};
 
-    pub async fn uia_snapshot(_cap: u32, _snapshot_id: &str) -> Result<ImpSnapshot, String> {
+    pub async fn uia_snapshot(
+        _cap: u32,
+        _snapshot_id: &str,
+        _window: Option<crate::protocol::WindowSelector>,
+    ) -> Result<ImpSnapshot, String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub async fn window_list() -> Result<Vec<crate::protocol::WindowInfo>, String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub async fn window_raise(
+        _selector: crate::protocol::WindowSelector,
+    ) -> Result<crate::protocol::WindowInfo, String> {
         Err(UNSUPPORTED.into())
     }
 
@@ -708,9 +777,27 @@ mod imp {
         v.0.get(node as usize).cloned()
     }
 
-    pub async fn uia_snapshot(cap: u32, snapshot_id: &str) -> Result<ImpSnapshot, String> {
+    pub async fn uia_snapshot(
+        cap: u32,
+        snapshot_id: &str,
+        window: Option<crate::protocol::WindowSelector>,
+    ) -> Result<ImpSnapshot, String> {
         let sid = snapshot_id.to_string();
-        tokio::task::spawn_blocking(move || uia_blocking(cap, &sid))
+        tokio::task::spawn_blocking(move || uia_blocking(cap, &sid, window))
+            .await
+            .map_err(|e| format!("gui task failed: {e}"))?
+    }
+
+    pub async fn window_list() -> Result<Vec<crate::protocol::WindowInfo>, String> {
+        tokio::task::spawn_blocking(move || window_list_blocking())
+            .await
+            .map_err(|e| format!("gui task failed: {e}"))?
+    }
+
+    pub async fn window_raise(
+        selector: crate::protocol::WindowSelector,
+    ) -> Result<crate::protocol::WindowInfo, String> {
+        tokio::task::spawn_blocking(move || window_raise_blocking(selector))
             .await
             .map_err(|e| format!("gui task failed: {e}"))?
     }
@@ -752,22 +839,173 @@ mod imp {
         }
     }
 
-    fn uia_blocking(cap: u32, snapshot_id: &str) -> Result<ImpSnapshot, String> {
+    fn uia_blocking(
+        cap: u32,
+        snapshot_id: &str,
+        window: Option<crate::protocol::WindowSelector>,
+    ) -> Result<ImpSnapshot, String> {
         init_com();
-        let result = unsafe { uia_inner(cap, snapshot_id) };
+        let result = unsafe { uia_inner(cap, snapshot_id, window) };
         unsafe { CoUninitialize() };
         result
     }
 
-    unsafe fn uia_inner(cap: u32, snapshot_id: &str) -> Result<ImpSnapshot, String> {
+    // ----- window enumeration / raise (Win32) -----
+
+    fn window_list_blocking() -> Result<Vec<crate::protocol::WindowInfo>, String> {
+        unsafe { Ok(enum_windows_inner()) }
+    }
+
+    unsafe fn enum_windows_inner() -> Vec<crate::protocol::WindowInfo> {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        };
+        struct Ctx {
+            windows: Vec<crate::protocol::WindowInfo>,
+            foreground: isize,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let minimized = IsIconic(hwnd).as_bool();
+            // Skip windows that are neither visible nor minimized when the title is empty.
+            if !visible && !minimized && title.is_empty() {
+                return BOOL(1);
+            }
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut process = String::new();
+            if pid != 0 {
+                if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = [0u16; 1024];
+                    let mut plen = pbuf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_FORMAT(0),
+                        windows::core::PWSTR(pbuf.as_mut_ptr()),
+                        &mut plen,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                        process = full
+                            .rsplit(|c| c == '\\' || c == '/')
+                            .next()
+                            .unwrap_or(&full)
+                            .to_string();
+                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                }
+            }
+            ctx.windows.push(crate::protocol::WindowInfo {
+                handle: hwnd.0 as i64,
+                title,
+                process,
+                pid,
+                rect: [rect.left, rect.top, rect.right, rect.bottom],
+                foreground: hwnd.0 as isize == ctx.foreground,
+                visible,
+                minimized,
+            });
+            BOOL(1)
+        }
+        let fg = GetForegroundWindow();
+        let mut ctx = Ctx {
+            windows: Vec::new(),
+            foreground: fg.0 as isize,
+        };
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        ctx.windows
+    }
+
+    fn window_raise_blocking(
+        selector: crate::protocol::WindowSelector,
+    ) -> Result<crate::protocol::WindowInfo, String> {
+        unsafe {
+            let windows = enum_windows_inner();
+            let info = super::match_window_selector(&windows, &selector)?.clone();
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                AttachThreadInput, BringWindowToTop, GetForegroundWindow,
+                GetWindowThreadProcessId, IsIconic, SetActiveWindow, SetForegroundWindow,
+                ShowWindow, SW_RESTORE,
+            };
+            let hwnd = HWND(info.handle as *mut std::ffi::c_void);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let current = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let target_thread = GetWindowThreadProcessId(hwnd, None);
+            let attach_fg = fg_thread != 0 && fg_thread != current;
+            let attach_target = target_thread != 0 && target_thread != current && target_thread != fg_thread;
+            if attach_fg {
+                let _ = AttachThreadInput(current, fg_thread, true);
+            }
+            if attach_target {
+                let _ = AttachThreadInput(current, target_thread, true);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            if attach_target {
+                let _ = AttachThreadInput(current, target_thread, false);
+            }
+            if attach_fg {
+                let _ = AttachThreadInput(current, fg_thread, false);
+            }
+            let now_fg = GetForegroundWindow();
+            super::raise_outcome(info.handle, now_fg.0 as i64)?;
+            Ok(info)
+        }
+    }
+
+    unsafe fn uia_inner(
+        cap: u32,
+        snapshot_id: &str,
+        window: Option<crate::protocol::WindowSelector>,
+    ) -> Result<ImpSnapshot, String> {
         let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("uia automation unavailable: {e}"))?;
-        // Foreground window first; the desktop root is the
-        // documented fallback when there is no foreground window
-        // (or it vanished between the two calls).
-        let root = foreground_element(&automation)
-            .or_else(|| automation.GetRootElement().ok())
-            .ok_or("uia: no root element available")?;
+        // Targeted snapshot: resolve root from selector via
+        // ElementFromHandle (handle, or first window_list match
+        // for process/title). No selector = existing
+        // foreground-then-desktop-root behavior, unchanged.
+        let root = if let Some(sel) = &window {
+            let windows = enum_windows_inner();
+            let info = super::match_window_selector(&windows, sel)?;
+            use windows::Win32::Foundation::HWND;
+            let hwnd = HWND(info.handle as *mut std::ffi::c_void);
+            Some(
+                automation
+                    .ElementFromHandle(hwnd)
+                    .map_err(|e| format!("uia ElementFromHandle failed: {e}"))?,
+            )
+        } else {
+            foreground_element(&automation).or_else(|| automation.GetRootElement().ok())
+        }
+        .ok_or("uia: no root element available")?;
         let walker = automation
             .RawViewWalker()
             .map_err(|e| format!("uia walker unavailable: {e}"))?;
@@ -779,6 +1017,11 @@ mod imp {
             descriptors: Vec::new(),
         };
         let tree = walk(&walker, &root, 0, &mut state);
+        // Snapshot binding: the cached elements below are the live
+        // elements walked from `root`, so they are bound to the
+        // window the snapshot was rooted at (targeted or
+        // foreground). uia_action on this snapshot_id therefore
+        // acts on that window even if foreground changes later.
         store_elements(snapshot_id.to_string(), std::mem::take(&mut state.elements));
         Ok(ImpSnapshot {
             json: tree.to_string(),
@@ -1489,6 +1732,57 @@ mod tests {
             .is_err(),
             "unknown uia action rejected"
         );
+    }
+
+    fn win(handle: i64, title: &str, process: &str) -> crate::protocol::WindowInfo {
+        crate::protocol::WindowInfo {
+            handle,
+            title: title.into(),
+            process: process.into(),
+            pid: 1,
+            rect: [0, 0, 100, 100],
+            foreground: false,
+            visible: true,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn selector_matching() {
+        use crate::protocol::WindowSelector;
+        let wins = vec![
+            win(10, "Notepad - hello.txt", "notepad.exe"),
+            win(20, "Google Chrome", "chrome.exe"),
+        ];
+        // handle wins even if process/title would match another
+        let sel = WindowSelector {
+            handle: Some(20),
+            process: Some("notepad.exe".into()),
+            title_contains: Some("Notepad".into()),
+        };
+        assert_eq!(match_window_selector(&wins, &sel).unwrap().handle, 20);
+        // process case-insensitive exact
+        let sel = WindowSelector { handle: None, process: Some("NOTEPAD.EXE".into()), title_contains: None };
+        assert_eq!(match_window_selector(&wins, &sel).unwrap().handle, 10);
+        // process exact, not substring
+        let sel = WindowSelector { handle: None, process: Some("note".into()), title_contains: None };
+        assert_eq!(match_window_selector(&wins, &sel).unwrap_err(), "window_not_found");
+        // title case-insensitive contains
+        let sel = WindowSelector { handle: None, process: None, title_contains: Some("chrome".into()) };
+        assert_eq!(match_window_selector(&wins, &sel).unwrap().handle, 20);
+        // no match
+        let sel = WindowSelector { handle: None, process: None, title_contains: Some("NoSuch".into()) };
+        assert_eq!(match_window_selector(&wins, &sel).unwrap_err(), "window_not_found");
+        let sel = WindowSelector::default();
+        assert_eq!(match_window_selector(&wins, &sel).unwrap_err(), "window_not_found");
+    }
+
+    #[test]
+    fn raise_outcome_decision() {
+        assert!(raise_outcome(42, 42).is_ok());
+        let e = raise_outcome(42, 7).unwrap_err();
+        assert!(e.starts_with("raise_refused"), "{e}");
+        assert!(raise_outcome(42, 0).is_err());
     }
 
     #[test]

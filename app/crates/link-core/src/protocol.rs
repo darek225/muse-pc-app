@@ -255,6 +255,29 @@ pub enum Msg {
         id: String,
         #[serde(default)]
         max_nodes: Option<u32>,
+        #[serde(default)]
+        window: Option<WindowSelector>,
+    },
+    /// Client -> device: enumerate top-level windows (metadata only).
+    WindowList {
+        id: String,
+    },
+    /// Device -> client: window list reply.
+    WindowListResult {
+        id: String,
+        windows: Vec<WindowInfo>,
+    },
+    /// Client -> device: raise a window to foreground.
+    WindowRaise {
+        id: String,
+        selector: WindowSelector,
+    },
+    /// Device -> client: window raised (verified foreground).
+    WindowRaised {
+        id: String,
+        handle: i64,
+        title: String,
+        process: String,
     },
     /// Device -> client: the UIA element tree as a JSON string
     /// (node shape documented in gui.rs), with the walk's node
@@ -339,6 +362,28 @@ pub enum Msg {
         width: u32,
         height: u32,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub handle: i64,
+    pub title: String,
+    pub process: String,
+    pub pid: u32,
+    pub rect: [i32; 4],
+    pub foreground: bool,
+    pub visible: bool,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WindowSelector {
+    #[serde(default)]
+    pub handle: Option<i64>,
+    #[serde(default)]
+    pub process: Option<String>,
+    #[serde(default)]
+    pub title_contains: Option<String>,
 }
 
 /// One tracked-proc entry in a ProcEntries reply
