@@ -215,7 +215,7 @@ fn create_job_for_child(child: &tokio::process::Child) -> Option<isize> {
         {
             return None;
         }
-        let proc_handle = HANDLE(child.raw_handle());
+        let proc_handle = HANDLE(child.raw_handle()?);
         if AssignProcessToJobObject(job, proc_handle).is_err() {
             return None;
         }
