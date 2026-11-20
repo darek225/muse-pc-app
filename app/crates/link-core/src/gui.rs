@@ -940,11 +940,12 @@ mod imp {
             let windows = enum_windows_inner();
             let info = super::match_window_selector(&windows, &selector)?.clone();
             use windows::Win32::Foundation::HWND;
-            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::System::Threading::{
+                AttachThreadInput, GetCurrentThreadId, SetActiveWindow,
+            };
             use windows::Win32::UI::WindowsAndMessaging::{
-                AttachThreadInput, BringWindowToTop, GetForegroundWindow,
-                GetWindowThreadProcessId, IsIconic, SetActiveWindow, SetForegroundWindow,
-                ShowWindow, SW_RESTORE,
+                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                SetForegroundWindow, ShowWindow, SW_RESTORE,
             };
             let hwnd = HWND(info.handle as *mut std::ffi::c_void);
             if IsIconic(hwnd).as_bool() {
