@@ -27,5 +27,12 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
 ] }
+
+# proc tree termination on Unix (SPEC_PROCKILL): procs.rs spawns
+# each proc in its own process group and SIGKILLs the group via
+# libc::killpg. Target-gated so Windows builds never compile it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }

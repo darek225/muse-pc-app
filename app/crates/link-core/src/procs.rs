@@ -21,6 +21,20 @@
 //! This guarantees that once a proc reports exited, its retained
 //! tail is complete, and no ProcOutput frame arrives after
 //! ProcDone.
+//!
+//! Tree termination (SPEC_PROCKILL.md): killing only the spawned
+//! root (`Child::kill`) leaves descendants alive: they keep
+//! working and keep the stdout/stderr pipes open, so the EOF gate
+//! above cannot close and the proc lingers until the tree happens
+//! to finish on its own. Every spawned proc is therefore placed
+//! in a killable tree container at spawn time (see TreeControl):
+//! a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+//! or its own Unix process group. Kill and timeout both terminate
+//! the whole container, and ProcRegistry::kill does not report
+//! success until the tree is verified dead (waiter done flag,
+//! which the EOF gate makes imply every pipe holder is gone, plus
+//! on Unix an empty process group) or KILL_VERIFY_DEADLINE
+//! passes, in which case it reports failure.
 
 use crate::protocol::{Msg, ProcEntry};
 use std::collections::{HashMap, VecDeque};
@@ -92,6 +106,124 @@ pub struct TailInfo {
     pub lines: Vec<String>,
 }
 
+/// How long ProcRegistry::kill waits for the tree to be verified
+/// dead before reporting failure instead of success
+/// (SPEC_PROCKILL requirement 2: success only on verified death,
+/// or a short bounded deadline, after which the kill reports a
+/// distinct failure via ok=false).
+pub const KILL_VERIFY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Platform handle to the spawned proc's whole tree, created at
+/// spawn time so a later kill can terminate every descendant,
+/// not just the root. Immutable after spawn: the waiter (kill and
+/// timeout branches) and the kill verifier read it through the
+/// shared ProcSlot.
+#[cfg(windows)]
+struct TreeControl {
+    /// Job Object handle (raw value so the slot stays Send/Sync
+    /// without holding the windows HANDLE wrapper across tasks).
+    /// The job is created with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    /// and the child is assigned immediately after spawn; the
+    /// handle is kept for the slot's lifetime and never closed
+    /// early, because closing the last handle would kill the job.
+    job: Option<isize>,
+}
+
+#[cfg(unix)]
+struct TreeControl {
+    /// Process group id of the spawned child. The child is
+    /// spawned with process_group(0), so pgid == child pid and
+    /// every descendant that does not setsid itself into a new
+    /// group stays in it.
+    pgid: Option<i32>,
+}
+
+#[cfg(not(any(windows, unix)))]
+struct TreeControl;
+
+impl TreeControl {
+    /// Terminate the whole tree, promptly. Best-effort: callers
+    /// still `Child::kill` the root afterwards as a fallback for
+    /// the case where container setup failed at spawn.
+    fn terminate(&self) {
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job {
+                unsafe {
+                    use windows::Win32::Foundation::HANDLE;
+                    use windows::Win32::System::JobObjects::TerminateJobObject;
+                    let _ = TerminateJobObject(HANDLE(job as *mut std::ffi::c_void), 1);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid {
+                // Negative-pid kill semantics via killpg: SIGKILL
+                // to every process in the group, root included.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// Unix only: true when no process remains in the group
+    /// (killpg(pgid, 0) fails with ESRCH). A zombie still counts
+    /// as present until reaped; orphaned descendants are
+    /// reparented to init, which reaps them, so a killed tree
+    /// reaches ESRCH promptly.
+    #[cfg(unix)]
+    fn group_gone(&self) -> bool {
+        match self.pgid {
+            None => true,
+            Some(pgid) => {
+                let rc = unsafe { libc::killpg(pgid, 0) };
+                if rc == 0 {
+                    false
+                } else {
+                    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                }
+            }
+        }
+    }
+}
+
+/// Create the Windows Job Object for a freshly spawned child and
+/// assign the child to it. Returns the raw job handle value, or
+/// None if any step fails (the proc then degrades to the old
+/// root-only kill behaviour rather than failing to start).
+#[cfg(windows)]
+fn create_job_for_child(child: &tokio::process::Child) -> Option<isize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+        JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let proc_handle = HANDLE(child.as_raw_handle());
+        if AssignProcessToJobObject(job, proc_handle).is_err() {
+            return None;
+        }
+        Some(job.0 as isize)
+    }
+}
+
 struct ProcSlot {
     cmd: String,
     started_at: u64,
@@ -101,6 +233,7 @@ struct ProcSlot {
     ring: Mutex<RingBuffer>,
     last_output_at: Mutex<Option<u64>>,
     reader_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tree: TreeControl,
 }
 
 #[derive(Default)]
@@ -179,12 +312,29 @@ impl ProcRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        // Unix: the child leads its own process group so the
+        // whole tree can be SIGKILLed by pgid (TreeControl).
+        #[cfg(unix)]
+        builder.process_group(0);
         if let Some(dir) = &cwd {
             builder.current_dir(dir);
         }
         let mut child = builder
             .spawn()
             .map_err(|e| format!("spawn failed: {e}"))?;
+        // Tree container, set up immediately after spawn, before
+        // the child can fork descendants that would escape it.
+        #[cfg(windows)]
+        let tree = TreeControl {
+            job: create_job_for_child(&child),
+        };
+        #[cfg(unix)]
+        let tree = TreeControl {
+            // process_group(0) above makes the child's pid its pgid.
+            pgid: child.id().map(|pid| pid as i32),
+        };
+        #[cfg(not(any(windows, unix)))]
+        let tree = TreeControl;
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let slot = Arc::new(ProcSlot {
             cmd: cmd.clone(),
@@ -195,6 +345,7 @@ impl ProcRegistry {
             ring: Mutex::new(RingBuffer::new(RING_MAX_LINES, RING_MAX_BYTES)),
             last_output_at: Mutex::new(None),
             reader_handles: Mutex::new(Vec::new()),
+            tree,
         });
         self.slots
             .lock()
@@ -223,10 +374,17 @@ impl ProcRegistry {
             let (exit_code, timed_out) = tokio::select! {
                 r = child.wait() => (r.ok().and_then(|s| s.code()), false),
                 _ = &mut kill_rx => {
+                    // Tree termination, not just the root: kill
+                    // the Job Object / process group first, then
+                    // the root as a fallback (SPEC_PROCKILL).
+                    slot_w.tree.terminate();
                     let _ = child.kill().await;
                     (child.wait().await.ok().and_then(|s| s.code()), false)
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_s)), if timeout_s > 0 => {
+                    // Same tree-termination path as kill: a timed
+                    // out proc must not leave its tree behind.
+                    slot_w.tree.terminate();
                     let _ = child.kill().await;
                     (child.wait().await.ok().and_then(|s| s.code()), true)
                 }
@@ -325,6 +483,19 @@ impl ProcRegistry {
         Ok(data.len())
     }
 
+    /// Kill the proc's whole tree and report success only once
+    /// the tree is verified dead (SPEC_PROCKILL requirement 2).
+    ///
+    /// Verification: the waiter's done flag is set only after the
+    /// EOF gate drains, which requires every descendant holding
+    /// the stdout/stderr pipes to be dead; on Unix the process
+    /// group must additionally be gone (killpg(pgid, 0) -> ESRCH),
+    /// which also covers descendants that closed the pipes but
+    /// kept running. If verification does not complete within
+    /// KILL_VERIFY_DEADLINE (5s), returns false: the caller must
+    /// not tell the user the kill succeeded. A proc that already
+    /// exited on its own returns false and keeps its real exit
+    /// code (requirement 4).
     pub async fn kill(&self, proc_id: &str) -> bool {
         let slot = {
             let slots = self.slots.lock().await;
@@ -335,11 +506,26 @@ impl ProcRegistry {
             return false;
         }
         let tx = slot.kill_tx.lock().await.take();
-        if let Some(tx) = tx {
-            let _ = tx.send(());
-            true
-        } else {
-            false
+        match tx {
+            Some(tx) => {
+                let _ = tx.send(());
+            }
+            None => return false,
+        }
+        let deadline = std::time::Instant::now() + KILL_VERIFY_DEADLINE;
+        loop {
+            if slot.done.lock().await.0 {
+                #[cfg(unix)]
+                if slot.tree.group_gone() {
+                    return true;
+                }
+                #[cfg(not(unix))]
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 }
@@ -418,6 +604,94 @@ mod tests {
             assert_eq!(tail.lines.first().map(|s| s.as_str()), Some("501"));
             assert_eq!(tail.lines.last().map(|s| s.as_str()), Some("2500"));
         }
+    }
+
+    #[tokio::test]
+    async fn kill_after_natural_exit_returns_false_and_keeps_exit_code() {
+        // SPEC_PROCKILL requirement 4: a proc that finished on
+        // its own before the kill lands is not a kill: kill()
+        // returns false and the real exit code is preserved.
+        let registry = ProcRegistry::new();
+        let (tx, mut _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let proc_id = registry
+            .start(
+                "test-req".to_string(),
+                "echo natural-done; exit 7".to_string(),
+                None,
+                0,
+                tx.clone(),
+            )
+            .await
+            .expect("proc start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let tail = loop {
+            let t = registry.tail(&proc_id, 50).await.expect("tail");
+            if t.status == "exited" {
+                break t;
+            }
+            assert!(std::time::Instant::now() < deadline, "proc did not exit");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(tail.exit_code, Some(7));
+        assert!(!registry.kill(&proc_id).await, "kill of exited proc must be false");
+        let tail2 = registry.tail(&proc_id, 50).await.expect("tail");
+        assert_eq!(tail2.exit_code, Some(7), "real exit code must survive the kill call");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_terminates_whole_process_group() {
+        // SPEC_PROCKILL criteria 1-2 at unit level: root sh spawns
+        // a background grandchild sh that ticks forever; both are
+        // in the root's process group. kill() must report success
+        // only with the group actually gone and output frozen.
+        let registry = ProcRegistry::new();
+        let (tx, mut _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let cmd = "sh -c 'while true; do echo nested-tick; sleep 0.5; done' & wait".to_string();
+        let proc_id = registry
+            .start("test-req".to_string(), cmd, None, 0, tx.clone())
+            .await
+            .expect("proc start");
+        // Wait for at least two grandchild ticks.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let t = registry.tail(&proc_id, 50).await.expect("tail");
+            if t.lines.iter().filter(|l| *l == "nested-tick").count() >= 2 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no ticks from grandchild");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pgid = {
+            let slots = registry.slots.lock().await;
+            slots.get(&proc_id).expect("slot").tree.pgid
+        };
+        assert!(pgid.is_some(), "unix spawn must record a pgid");
+        let started = std::time::Instant::now();
+        assert!(registry.kill(&proc_id).await, "kill must verify death and return true");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "verified kill took {:?}",
+            started.elapsed()
+        );
+        let tail = registry.tail(&proc_id, 50).await.expect("tail");
+        assert_eq!(tail.status, "exited");
+        // Group is gone (ESRCH), not just the root.
+        let slot_check = {
+            let slots = registry.slots.lock().await;
+            slots.get(&proc_id).expect("slot").tree.group_gone()
+        };
+        assert!(slot_check, "process group must be gone after verified kill");
+        // Output frozen: no new ticks after the kill.
+        let ticks_at_kill = tail.lines.iter().filter(|l| *l == "nested-tick").count();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let tail2 = registry.tail(&proc_id, 50).await.expect("tail");
+        assert_eq!(
+            tail2.lines.iter().filter(|l| *l == "nested-tick").count(),
+            ticks_at_kill,
+            "grandchild produced output after the kill"
+        );
+        assert_eq!(tail2.last_output_at, tail.last_output_at);
     }
 
     #[test]
