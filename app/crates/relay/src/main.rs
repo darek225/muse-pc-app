@@ -145,6 +145,8 @@ fn is_request(v: &Value) -> bool {
             | Some("uia_action")
             | Some("input")
             | Some("input_batch")
+            | Some("window_list")
+            | Some("window_raise")
             | Some("signed")
     )
 }
