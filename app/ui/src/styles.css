@@ -45,6 +45,15 @@ body {
 .plate .spacer { flex: 1; }
 .plate-read { text-align: right; }
 .plate-read .big { font-family: "JetBrains Mono", monospace; font-weight: 700; font-size: 15px; }
+.approval-strip {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 10px;
+  padding: 10px 14px; background: var(--panel);
+  border-bottom: 1px solid var(--line2);
+  max-height: 45vh; overflow-y: auto;
+}
+.slip.expired {
+  border-color: var(--line2); border-top-color: var(--ink-dim); opacity: 0.72;
+}
 .body { flex: 1; display: flex; min-height: 0; }
 .nav {
   width: 196px; border-right: 1px solid var(--line2); background: var(--panel);

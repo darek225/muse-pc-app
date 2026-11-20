@@ -31,10 +31,116 @@ interface PendingApproval {
 
 type TierValue = "allow" | "ask" | "never";
 
-interface TiersState {
-  exec: TierValue;
-  file_read: TierValue;
-  file_write: TierValue;
+type TiersState = Record<string, TierValue>;
+
+interface ExpiredApproval {
+  approval_id: string;
+  capability: string;
+  detail: string;
+  time: string;
+}
+
+const CANONICAL_TIERS: [string, string][] = [
+  ["exec", "EXEC"],
+  ["file_read", "FILE READ"],
+  ["file_write", "FILE WRITE"],
+  ["gui", "GUI"],
+];
+
+function tierLabel(capability: string): string {
+  const known = CANONICAL_TIERS.find(([cap]) => cap === capability);
+  if (known) return known[1];
+  return capability.toUpperCase().replace(/_/g, " ");
+}
+
+function orderedTierCaps(tiers: TiersState): string[] {
+  const canonical = CANONICAL_TIERS.map(([cap]) => cap).filter((cap) => cap in tiers);
+  const extras = Object.keys(tiers).filter(
+    (cap) => !CANONICAL_TIERS.some(([known]) => known === cap)
+  );
+  return [...canonical, ...extras];
+}
+
+function TierSeg({
+  capability,
+  tiers,
+  inTauri,
+  onUpdate,
+  className,
+}: {
+  capability: string;
+  tiers: TiersState;
+  inTauri: boolean;
+  onUpdate: (capability: string, tier: TierValue) => void;
+  className?: string;
+}) {
+  const label = tierLabel(capability);
+  const value = tiers[capability] ?? "ask";
+  return (
+    <span
+      className={className ? `seg ${className}` : "seg"}
+      role="group"
+      aria-label={`${label} tier`}
+    >
+      {(["allow", "ask", "never"] as TierValue[]).map((t) => (
+        <button
+          key={t}
+          className={value === t ? "active" : ""}
+          disabled={!inTauri}
+          onClick={() => onUpdate(capability, t)}
+        >
+          {t.toUpperCase()}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+function TierRows({
+  tiers,
+  inTauri,
+  onUpdate,
+  variant,
+}: {
+  tiers: TiersState;
+  inTauri: boolean;
+  onUpdate: (capability: string, tier: TierValue) => void;
+  variant: "lcd" | "panel";
+}) {
+  const caps = orderedTierCaps(tiers);
+  if (variant === "lcd") {
+    return (
+      <>
+        {caps.map((cap) => (
+          <div className="vrow" key={cap}>
+            <span>
+              {tierLabel(cap)} — {(tiers[cap] ?? "ask").toUpperCase()}
+            </span>
+            <TierSeg
+              capability={cap}
+              tiers={tiers}
+              inTauri={inTauri}
+              onUpdate={onUpdate}
+              className="lcd-seg"
+            />
+          </div>
+        ))}
+      </>
+    );
+  }
+  return (
+    <>
+      {caps.map((cap) => (
+        <div className="tier-row" key={cap}>
+          <div className="tier-head">
+            <span className="k">{tierLabel(cap)}</span>
+            <span className="v">{(tiers[cap] ?? "ask").toUpperCase()}</span>
+          </div>
+          <TierSeg capability={cap} tiers={tiers} inTauri={inTauri} onUpdate={onUpdate} />
+        </div>
+      ))}
+    </>
+  );
 }
 
 interface LinkState {
@@ -71,10 +177,12 @@ export default function App() {
   const [deviceName, setDeviceName] = useState("THIS PC");
   const [job, setJob] = useState<Job | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [expired, setExpired] = useState<ExpiredApproval[]>([]);
   const [tiers, setTiers] = useState<TiersState>({
     exec: "ask",
     file_read: "allow",
     file_write: "ask",
+    gui: "ask",
   });
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [linkId, setLinkId] = useState<string>("");
@@ -84,7 +192,19 @@ export default function App() {
   const [, setTick] = useState(0);
   const jobRef = useRef<Job | null>(null);
   jobRef.current = job;
+  const approvalsRef = useRef<PendingApproval[]>([]);
+  approvalsRef.current = approvals;
+  const expiredRef = useRef<ExpiredApproval[]>([]);
+  expiredRef.current = expired;
+  const decidedLocallyRef = useRef<Set<string>>(new Set());
   const chatHostRef = useRef<HTMLDivElement | null>(null);
+
+  const pushExpired = (entry: ExpiredApproval) =>
+    setExpired((prev) =>
+      prev.some((e) => e.approval_id === entry.approval_id)
+        ? prev
+        : [entry, ...prev].slice(0, 3)
+    );
 
   // Keep the native chat pane glued to the center panel's rect.
   useEffect(() => {
@@ -168,11 +288,7 @@ export default function App() {
         try {
           const t = await invoke<{ map: Record<string, TierValue> }>("get_tiers");
           if (t && t.map) {
-            setTiers((prev) => ({
-              exec: t.map.exec ?? prev.exec,
-              file_read: t.map.file_read ?? prev.file_read,
-              file_write: t.map.file_write ?? prev.file_write,
-            }));
+            setTiers((prev) => ({ ...prev, ...t.map }));
           }
         } catch {
           // keep product defaults
@@ -250,12 +366,24 @@ export default function App() {
               );
               pushRecord(`Approval requested: ${ev.capability}`, "accent");
               break;
-            case "approval_resolved":
+            case "approval_resolved": {
+              const resolved = approvalsRef.current.find(
+                (a) => a.approval_id === ev.approval_id
+              );
+              if (ev.decision === "timeout" && resolved) {
+                pushExpired({
+                  approval_id: resolved.approval_id,
+                  capability: resolved.capability,
+                  detail: resolved.detail,
+                  time: clock(),
+                });
+              }
               setApprovals((prev) =>
                 prev.filter((a) => a.approval_id !== ev.approval_id)
               );
               pushRecord(`Approval resolved: ${ev.decision}`, "accent");
               break;
+            }
             case "pairing_code":
               setPairingCode(ev.code);
               pushRecord(`Pairing code: ${ev.code}`, "accent");
@@ -276,6 +404,44 @@ export default function App() {
     };
   }, []);
 
+  // Resync pending approvals from the core: a missed live event
+  // self-heals here, and a slip that vanishes without a resolved
+  // event (and without a local decision) is kept as an expired trace.
+  useEffect(() => {
+    if (!inTauri) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const pending = await invoke<PendingApproval[]>("pending_approvals");
+        if (cancelled) return;
+        const coreIds = new Set(pending.map((a) => a.approval_id));
+        const disappeared = approvalsRef.current.filter(
+          (a) =>
+            !coreIds.has(a.approval_id) && !decidedLocallyRef.current.has(a.approval_id)
+        );
+        for (const gone of disappeared) {
+          if (!expiredRef.current.some((e) => e.approval_id === gone.approval_id)) {
+            pushExpired({
+              approval_id: gone.approval_id,
+              capability: gone.capability,
+              detail: gone.detail,
+              time: clock(),
+            });
+          }
+        }
+        setApprovals(pending);
+      } catch {
+        // core unreachable this tick; keep current slips
+      }
+    };
+    const id = setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [inTauri]);
+
   const togglePause = async () => {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -293,6 +459,7 @@ export default function App() {
         decision,
       });
       if (ok) {
+        decidedLocallyRef.current.add(approvalId);
         setApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
       }
     } catch {
@@ -300,7 +467,7 @@ export default function App() {
     }
   };
 
-  const updateTier = async (capability: keyof TiersState, tier: TierValue) => {
+  const updateTier = async (capability: string, tier: TierValue) => {
     if (!inTauri) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -330,10 +497,73 @@ export default function App() {
         <span className="spacer" />
         <div className="plate-read">
           <div className="big">LINK: {linkWord}</div>
-          <div className="etch">CH 01 · WSS/443 · SIGNED{inTauri ? "" : " · PREVIEW"}</div>
+          <div className="etch">
+            CH 01 · WSS/443 · SIGNED{inTauri ? "" : " · PREVIEW"}
+            {approvals.length > 0
+              ? ` · ${approvals.length} APPROVAL${approvals.length === 1 ? "" : "S"} PENDING`
+              : ""}
+          </div>
         </div>
         <span className="screw" />
       </div>
+      {inTauri && (approvals.length > 0 || expired.length > 0) && (
+        <div className="approval-strip">
+          {approvals.map((a) => (
+            <div className="slip" key={a.approval_id}>
+              <h4>
+                AUTHORIZATION — {a.capability.toUpperCase()}
+                <span className="tm">{a.approval_id.slice(0, 12)}</span>
+              </h4>
+              <div className="slip-detail" title={a.detail}>
+                {a.detail.length > 140 ? `${a.detail.slice(0, 140)}…` : a.detail}
+              </div>
+              <div className="slip-actions">
+                <button
+                  className="key-btn primary"
+                  onClick={() => decideApproval(a.approval_id, "approve_once")}
+                >
+                  APPROVE ONCE
+                </button>
+                <button
+                  className="key-btn"
+                  onClick={() => decideApproval(a.approval_id, "approve_always")}
+                >
+                  ALWAYS
+                </button>
+                <button
+                  className="key-btn deny"
+                  onClick={() => decideApproval(a.approval_id, "deny")}
+                >
+                  DENY
+                </button>
+              </div>
+            </div>
+          ))}
+          {expired.map((a) => (
+            <div className="slip expired" key={a.approval_id}>
+              <h4>
+                EXPIRED — {a.capability.toUpperCase()}
+                <span className="tm">{a.time}</span>
+              </h4>
+              <div className="slip-detail" title={a.detail}>
+                {a.detail.length > 140 ? `${a.detail.slice(0, 140)}…` : a.detail}
+              </div>
+              <div className="slip-actions">
+                <button
+                  className="key-btn"
+                  onClick={() =>
+                    setExpired((prev) =>
+                      prev.filter((e) => e.approval_id !== a.approval_id)
+                    )
+                  }
+                >
+                  DISMISS
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="body">
         <div className="nav">
           <div className="etch">Panel A — Function</div>
@@ -425,29 +655,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="viewpad">
-                  {(
-                    [
-                      ["exec", "EXEC"],
-                      ["file_read", "FILE READ"],
-                      ["file_write", "FILE WRITE"],
-                    ] as [keyof TiersState, string][]
-                  ).map(([cap, label]) => (
-                    <div className="vrow" key={cap}>
-                      <span>{label} — {tiers[cap].toUpperCase()}</span>
-                      <span className="seg lcd-seg" role="group" aria-label={`${label} tier`}>
-                        {(["allow", "ask", "never"] as TierValue[]).map((t) => (
-                          <button
-                            key={t}
-                            className={tiers[cap] === t ? "active" : ""}
-                            disabled={!inTauri}
-                            onClick={() => updateTier(cap, t)}
-                          >
-                            {t.toUpperCase()}
-                          </button>
-                        ))}
-                      </span>
-                    </div>
-                  ))}
+                  <TierRows tiers={tiers} inTauri={inTauri} onUpdate={updateTier} variant="lcd" />
                   <div className="vnote">
                     ASK holds each request for your approval. Changes save
                     on this device immediately.
@@ -538,70 +746,13 @@ export default function App() {
           )}
           <div className="panel">
             <div className="etch">Panel 04 — Tiers</div>
-            {(
-              [
-                ["exec", "EXEC"],
-                ["file_read", "FILE READ"],
-                ["file_write", "FILE WRITE"],
-              ] as [keyof TiersState, string][]
-            ).map(([cap, label]) => (
-              <div className="tier-row" key={cap}>
-                <div className="tier-head">
-                  <span className="k">{label}</span>
-                  <span className="v">{tiers[cap].toUpperCase()}</span>
-                </div>
-                <div className="seg" role="group" aria-label={`${label} tier`}>
-                  {(["allow", "ask", "never"] as TierValue[]).map((t) => (
-                    <button
-                      key={t}
-                      className={tiers[cap] === t ? "active" : ""}
-                      disabled={!inTauri}
-                      onClick={() => updateTier(cap, t)}
-                    >
-                      {t.toUpperCase()}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
+            <TierRows tiers={tiers} inTauri={inTauri} onUpdate={updateTier} variant="panel" />
             {!inTauri && (
               <div className="etch" style={{ marginTop: 8 }}>
                 Preview
               </div>
             )}
           </div>
-          {inTauri &&
-            approvals.map((a) => (
-              <div className="slip" key={a.approval_id}>
-                <h4>
-                  AUTHORIZATION — {a.capability.toUpperCase()}
-                  <span className="tm">{a.approval_id.slice(0, 12)}</span>
-                </h4>
-                <div className="slip-detail" title={a.detail}>
-                  {a.detail.length > 140 ? `${a.detail.slice(0, 140)}…` : a.detail}
-                </div>
-                <div className="slip-actions">
-                  <button
-                    className="key-btn primary"
-                    onClick={() => decideApproval(a.approval_id, "approve_once")}
-                  >
-                    APPROVE ONCE
-                  </button>
-                  <button
-                    className="key-btn"
-                    onClick={() => decideApproval(a.approval_id, "approve_always")}
-                  >
-                    ALWAYS
-                  </button>
-                  <button
-                    className="key-btn deny"
-                    onClick={() => decideApproval(a.approval_id, "deny")}
-                  >
-                    DENY
-                  </button>
-                </div>
-              </div>
-            ))}
           <div className="record">
             <div className="etch" style={{ marginBottom: 5 }}>Record — Last Entries</div>
             {record.length === 0 && <div className="ev"><span>No entries yet</span></div>}
