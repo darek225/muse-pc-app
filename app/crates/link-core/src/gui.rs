@@ -940,9 +940,12 @@ mod imp {
             let windows = enum_windows_inner();
             let info = super::match_window_selector(&windows, &selector)?.clone();
             use windows::Win32::Foundation::HWND;
-            use windows::Win32::System::Threading::{
-                AttachThreadInput, GetCurrentThreadId, SetActiveWindow,
-            };
+            // Note: SetActiveWindow has no free-function binding
+            // in windows 0.58 (checked System::Threading and
+            // UI::WindowsAndMessaging; CI E0432 on both), so the
+            // raise relies on AttachThreadInput + BringWindowToTop
+            // + SetForegroundWindow, verified below.
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
             use windows::Win32::UI::WindowsAndMessaging::{
                 BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
                 SetForegroundWindow, ShowWindow, SW_RESTORE,
@@ -969,7 +972,6 @@ mod imp {
             }
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetActiveWindow(hwnd);
             if attach_target {
                 let _ = AttachThreadInput(current, target_thread, false);
             }
