@@ -4,7 +4,7 @@
 # That suite spawns a local `wrangler dev` instance of the Worker
 # + PairRoom Durable Object and covers token rejection, device
 # TOFU, pairing, queueing, restart persistence, and the
-# pairing-code persistence regression tests (19 checks).
+# pairing-code persistence regression tests (21 checks).
 #
 # This wrapper cds to cloud-relay/ relative to THIS script (never
 # the caller's cwd), installs node_modules if missing, echoes the
