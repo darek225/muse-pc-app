@@ -1,7 +1,8 @@
 // Protocol test suite for the Muse PC Cloudflare relay.
 // Spawns `wrangler dev` itself, runs C1 protocol tests, restarts
 // wrangler against the same persist dir, then runs C2 persistence
-// checks. Prints per-test PASS/FAIL lines and a final summary.
+// checks and the C3/C4/C5 pairing-code persistence checks across
+// two restarts. Prints per-test PASS/FAIL lines and a final summary.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -242,6 +243,21 @@ const C3_CLIENT_PUBKEY = `c3-client-pubkey-${runId}`;
 const c4Link = link("c4room");
 const C4_DEVICE_PUBKEY = `c4-device-pubkey-${runId}`;
 const C4_CLIENT_PUBKEY = `c4-client-pubkey-${runId}`;
+
+// ---------- C5 shared state (rotated code persistence) ----------
+// The remaining uncovered edge in the eviction family: C1.6 covers
+// code rotation within one session, C3/C4 cover a FIRST announced
+// code surviving a restart, and C3.2 covers a burned code staying
+// burned. None covers a code produced by ROTATION after a
+// successful pairing: pair (burns code A), rotate to code B, then
+// restart. Code B is written by the pairing_code rotation path
+// after the burn cleared the expected code; if that write were
+// memory-only (the original defect class), B would be lost on
+// restart and the legitimate next client could never pair.
+const c5Link = link("c5room");
+const C5_DEVICE_PUBKEY = `c5-device-pubkey-${runId}`;
+const C5_CLIENT1_PUBKEY = `c5-client1-pubkey-${runId}`;
+const C5_CLIENT2_PUBKEY = `c5-client2-pubkey-${runId}`;
 
 let server = null;
 try {
@@ -591,6 +607,31 @@ try {
     await sleep(300);
   });
 
+  // C5 setup: pair with code A (burns it), then the device ROTATES
+  // to code B via a pairing_code frame, then leaves. Code B must
+  // survive the restarts and pair a new client in phase 3 (C5.1).
+  await runTest("C5.0 setup: pair burns code A, device rotates to code B, before restart", async () => {
+    const d = await connectHello(
+      c5Link,
+      deviceHello(c5Link, { pubkey: C5_DEVICE_PUBKEY, pairing_code: "555555" })
+    );
+    await d.waitWelcome();
+    const c1 = await connectHello(
+      c5Link,
+      clientHello(c5Link, { pairing_code: "555555", client_pubkey: C5_CLIENT1_PUBKEY })
+    );
+    await c1.waitWelcome();
+    await d.waitFor(
+      (f) => f.type === "client_key" && f.pubkey === C5_CLIENT1_PUBKEY,
+      5000,
+      "C5 initial client_key"
+    );
+    d.send({ type: "pairing_code", code: "666666" });
+    await sleep(650);
+    d.terminate();
+    await sleep(300);
+  });
+
   // ---------- restart for C2 ----------
   await stopServer(server);
   server = null;
@@ -690,6 +731,53 @@ try {
       !after.some((f) => f.type === "client_key"),
       `burned code produced a client_key: ${JSON.stringify(after)}`
     );
+  });
+
+  // C5.1: two restarts have passed since C5.0. The rotated code B
+  // (666666) must still be the expected code: presenting it pairs a
+  // new client (pin replacement), while the burned code A (555555)
+  // must not pair.
+  await runTest("C5.1 rotated pairing code survives restart", async () => {
+    const d = await connectHello(c5Link, deviceHello(c5Link, { pubkey: C5_DEVICE_PUBKEY }));
+    await d.waitWelcome();
+    await sleep(300);
+    // Burned code A: normal connect on the paired room, no pairing.
+    const mark = d.frames.length;
+    const cOld = await connectHello(
+      c5Link,
+      clientHello(c5Link, { pairing_code: "555555", client_pubkey: `CX5-${runId}` })
+    );
+    const wOld = await cOld.waitWelcome();
+    assert(wOld.device_online === true, "old-code client welcome device_online != true");
+    await sleep(700);
+    const afterOld = d.frames.slice(mark);
+    assert(
+      !afterOld.some((f) => f.type === "pairing_completed"),
+      `burned code A produced a pairing_completed: ${JSON.stringify(afterOld)}`
+    );
+    assert(
+      !afterOld.some((f) => f.type === "client_key"),
+      `burned code A produced a client_key: ${JSON.stringify(afterOld)}`
+    );
+    // Rotated code B: re-pair replaces the pin.
+    const mark2 = d.frames.length;
+    const c2 = await connectHello(
+      c5Link,
+      clientHello(c5Link, { pairing_code: "666666", client_pubkey: C5_CLIENT2_PUBKEY })
+    );
+    await c2.waitWelcome();
+    await d.waitFor(
+      (f) => f.type === "client_key" && f.pubkey === C5_CLIENT2_PUBKEY,
+      5000,
+      "re-pair client_key from rotated code"
+    );
+    const slice = d.frames.slice(mark2);
+    const iCompleted = slice.findIndex((f) => f.type === "pairing_completed");
+    const iKey = slice.findIndex(
+      (f) => f.type === "client_key" && f.pubkey === C5_CLIENT2_PUBKEY
+    );
+    assert(iCompleted >= 0, "rotated code produced no pairing_completed");
+    assert(iCompleted < iKey, "rotated re-pair order: pairing_completed must precede client_key");
   });
 } catch (e) {
   record("harness", false, String(e && e.message ? e.message : e).slice(0, 800));

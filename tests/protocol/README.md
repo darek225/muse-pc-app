@@ -54,7 +54,7 @@ cleans up its processes on exit.
 | Jobs stress (1) | `BIN=$BIN bash run_tests_jobs_stress.sh` | same | J4 tail completeness 10/10 immediately after ProcDone (EOF-gating invariant) |
 | Windows (6) | `BIN=$BIN bash run_tests_windows.sh` | same | Window ops Linux contract: gating, audit descriptors, clean platform errors, help |
 | WSS (5) | `BIN=$BIN MUSE_RELAY_URL=wss bash run_tests_wss.sh` | `MUSE_RELAY_URL` must be a `wss://` URL; the value `wss` selects the production relay | Live pairing + signed exec against the production Cloudflare relay; no rustls CryptoProvider panic |
-| CF (19) | `bash run_tests_cf.sh` | Node + npm (installs `cloud-relay/` deps if missing) | The Cloudflare Worker relay suite in `cloud-relay/tests/run.mjs` against local `wrangler dev`: pairing, TOFU, queueing, restart + pairing-code persistence |
+| CF (21) | `bash run_tests_cf.sh` | Node + npm (installs `cloud-relay/` deps if missing) | The Cloudflare Worker relay suite in `cloud-relay/tests/run.mjs` against local `wrangler dev`: pairing, TOFU, queueing, restart + pairing-code persistence (incl. rotated-code persistence, C5) |
 
 The WSS suite is env-gated: with `MUSE_RELAY_URL` unset or not a
 `wss://` URL it prints five `SKIP:` lines, a SKIPPED note, and a
