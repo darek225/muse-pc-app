@@ -131,3 +131,10 @@ return, and the deploy (replace
 relaunch via Start Muse PC Relay.cmd, verify state + exec from
 the VM, then two presence checks over 30+ minutes) runs as soon
 as it answers. Results will be appended here and committed.
+
+## Deploy + soak addendum (2026-11-22, parent-verified)
+
+- Deployed 2026-11-22 12:57 ET to DAREK225: CI installer (SHA-256 24745fbe7237ea6c758bef60681aabdd65b5ae89ab1ccfc48ac609922ab0e78d, hash re-verified on the PC after transfer), silent install exit 0, new exe 15,798,272 B, relaunched via a one-time interactive scheduled task (the PC runner has been dead since 2026-11-17). Deploy log on the PC: C:\Users\darek\muse-pc-jobs\deploy-linkfix.log.
+- Post-deploy verification: `muse-link state` answered (device=DAREK225, paused=false), test exec returned hostname darek225.
+- Soak: audit.jsonl shows a single link_connected at deploy (ts_ms 1795370258651) and ZERO link_error / link_connected events after it through 17:48 ET, ~4 h 50 min of continuous session on the fixed build. Soak PASS.
+- Merged to master as dc62765 after deploy verification.
