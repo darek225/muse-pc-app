@@ -105,8 +105,29 @@ Existing suites (branch binaries, this VM):
 
 ## Windows build
 
-(pending: CI run + PC build provenance recorded below)
+GitHub Actions build-windows, workflow_dispatch on the branch:
+run 44992859711, head bc23a8d, conclusion SUCCESS (workspace
+compile gate + Tauri release bundle + NSIS installer). The
+installer artifact is staged on the VM at
+~/workspace/muse-pc-ops/linkfix-ci/Muse PC_0.1.0_x64-setup.exe
+(3,603,391 bytes, SHA-256
+24745fbe7237ea6c758bef60681aabdd65b5ae89ab1ccfc48ac609922ab0e78d).
 
 ## Deploy + soak
 
-(pending)
+BLOCKED at the time of writing: the PC became unreachable
+mid-task. Timeline (2026-11-22, UTC): link state/exec answered
+normally at 06:0x; from ~06:10 every muse-link state/exec timed
+out while the relay still reported device_online:true (a
+hibernated socket not yet reaped - the incident's own signature
+from the relay's side); a 30-try / 45-minute retry watch
+(06:22-07:06) never got an answer; by ~07:07 the relay reported
+device_online:false (socket reaped). Tailscale SSH via the 3130
+tunnel also failed (proxy closed connection). No route to the
+PC exists until it wakes or its network returns; Darek was off
+the machine. A longer background watch is polling for its
+return, and the deploy (replace
+%LOCALAPPDATA%\Muse PC\muse-pc.exe with the fixed build,
+relaunch via Start Muse PC Relay.cmd, verify state + exec from
+the VM, then two presence checks over 30+ minutes) runs as soon
+as it answers. Results will be appended here and committed.
