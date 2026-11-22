@@ -52,6 +52,29 @@ pub enum DeviceEvent {
 
 pub type EventSink = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
 
+/// Liveness cadence for the device's relay connection.
+///
+/// The 2026-11-21 incident: the PC app showed "connection error"
+/// for ~3 hours while its process stayed alive and its TCP socket
+/// to the relay still read Established locally. The connection was
+/// half-open (the path died silently), and the old read loop had
+/// no liveness mechanism at all: no outbound WebSocket pings, no
+/// read deadline, so `stream.next()` awaited forever and the
+/// reconnect loop in `run()` never fired.
+///
+/// The fix makes silence fatal. The device sends a WebSocket Ping
+/// every PING_INTERVAL_S seconds; the relay (Cloudflare edge and
+/// the Rust relay alike) answers protocol pings with Pongs without
+/// any application traffic. ANY inbound frame (data, Pong, Ping)
+/// resets the read deadline; if nothing arrives within
+/// READ_DEADLINE_S the session is torn down and `run()` reconnects.
+/// 25 s ping keeps the path warm well inside typical middlebox
+/// idle timeouts; 75 s deadline tolerates two lost pongs and still
+/// bounds a silent death to ~75 s instead of hours. A config value
+/// of 0 selects these defaults (tests override with small values).
+pub const DEFAULT_PING_INTERVAL_S: u64 = 25;
+pub const DEFAULT_READ_DEADLINE_S: u64 = 75;
+
 #[derive(Debug, Clone)]
 pub struct DeviceConfig {
     pub relay_url: String,
@@ -60,6 +83,11 @@ pub struct DeviceConfig {
     pub device_name: String,
     pub data_dir: PathBuf,
     pub approval_timeout_s: u64,
+    /// WebSocket ping cadence for the relay connection; 0 = default.
+    pub ping_interval_s: u64,
+    /// Max silence from the relay before the session is declared
+    /// half-open and reconnected; 0 = default.
+    pub read_deadline_s: u64,
 }
 
 impl Default for DeviceConfig {
@@ -71,6 +99,8 @@ impl Default for DeviceConfig {
             device_name: "DEV-PC".into(),
             data_dir: PathBuf::from(".muse-pc"),
             approval_timeout_s: 120,
+            ping_interval_s: DEFAULT_PING_INTERVAL_S,
+            read_deadline_s: DEFAULT_READ_DEADLINE_S,
         }
     }
 }
@@ -556,12 +586,51 @@ impl Device {
         crate::ensure_crypto_provider();
         let relay_url = relay_connect_url(&self.cfg.relay_url, &self.cfg.link_id);
         let (ws, _) = tokio_tungstenite::connect_async(&relay_url).await?;
-        let (mut sink, mut stream) = ws.split();
+        let (sink, mut stream) = ws.split();
+        // The sink is shared between the writer task (application
+        // frames) and the ping task (liveness probes); sends are
+        // short, so a mutex costs nothing and keeps one ordered
+        // writer to the socket.
+        let sink = Arc::new(Mutex::new(sink));
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         *self.out_sender.lock().await = Some(out_tx.clone());
+        let writer_sink = sink.clone();
         let writer = tokio::spawn(async move {
             while let Some(text) = out_rx.recv().await {
-                if sink.send(Message::Text(text.into())).await.is_err() {
+                if writer_sink
+                    .lock()
+                    .await
+                    .send(Message::Text(text.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let ping_interval = std::time::Duration::from_secs(if self.cfg.ping_interval_s == 0 {
+            DEFAULT_PING_INTERVAL_S
+        } else {
+            self.cfg.ping_interval_s
+        });
+        let read_deadline = std::time::Duration::from_secs(if self.cfg.read_deadline_s == 0 {
+            DEFAULT_READ_DEADLINE_S
+        } else {
+            self.cfg.read_deadline_s
+        });
+        let ping_sink = sink.clone();
+        let ping_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ping_interval);
+            tick.tick().await; // consume the immediate first tick
+            loop {
+                tick.tick().await;
+                if ping_sink
+                    .lock()
+                    .await
+                    .send(Message::Ping(Vec::new().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -583,16 +652,43 @@ impl Device {
             .record("device", "link_connected", &self.cfg.relay_url)
             .await;
         (self.events)(DeviceEvent::Connected);
-        while let Some(Ok(msg)) = stream.next().await {
-            if let Message::Text(text) = msg {
-                if let Ok(parsed) = serde_json::from_str::<Msg>(&text) {
-                    self.handle(parsed, &out_tx).await;
+        // Read loop with a liveness deadline (see the constants at
+        // DeviceConfig): every frame, data or control, proves the
+        // path is alive; silence past the deadline means the
+        // connection is half-open, so the session ends with an
+        // error and run() reconnects. A Close frame ends the
+        // session promptly; a stream error ends it with the error.
+        let mut session_err: Option<anyhow::Error> = None;
+        loop {
+            match next_frame(&mut stream, read_deadline).await {
+                FrameOutcome::Text(text) => {
+                    if let Ok(parsed) = serde_json::from_str::<Msg>(&text) {
+                        self.handle(parsed, &out_tx).await;
+                    }
+                }
+                FrameOutcome::Liveness => {}
+                FrameOutcome::Closed => break,
+                FrameOutcome::Dead => {
+                    session_err = Some(anyhow::anyhow!(
+                        "liveness: no frame from relay within {}s; \
+                         assuming half-open connection",
+                        read_deadline.as_secs()
+                    ));
+                    break;
+                }
+                FrameOutcome::StreamError(e) => {
+                    session_err = Some(e.into());
+                    break;
                 }
             }
         }
         *self.out_sender.lock().await = None;
         writer.abort();
-        Ok(())
+        ping_task.abort();
+        match session_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Entry point for every inbound frame. Slice E signing gate:
@@ -1656,6 +1752,39 @@ impl Device {
     }
 }
 
+/// Outcome of waiting for the next relay frame under a deadline.
+enum FrameOutcome {
+    /// An application text frame to dispatch.
+    Text(String),
+    /// A non-text frame (Pong, Ping, Binary): no dispatch, but it
+    /// proves the path is alive and resets the deadline.
+    Liveness,
+    /// The peer closed the session (Close frame or stream end).
+    Closed,
+    /// Nothing arrived within the deadline: half-open connection.
+    Dead,
+    /// The stream itself errored.
+    StreamError(tokio_tungstenite::tungstenite::Error),
+}
+
+/// Wait for one frame with a hard deadline. Extracted from
+/// serve_once so the deadline logic is unit-testable with fake
+/// streams (see the tests module).
+async fn next_frame<S>(stream: &mut S, deadline: std::time::Duration) -> FrameOutcome
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    match tokio::time::timeout(deadline, stream.next()).await {
+        Err(_) => FrameOutcome::Dead,
+        Ok(None) => FrameOutcome::Closed,
+        Ok(Some(Ok(Message::Text(text)))) => FrameOutcome::Text(text.to_string()),
+        Ok(Some(Ok(Message::Close(_)))) => FrameOutcome::Closed,
+        Ok(Some(Ok(_))) => FrameOutcome::Liveness,
+        Ok(Some(Err(e))) => FrameOutcome::StreamError(e),
+    }
+}
+
 fn send(out: &mpsc::UnboundedSender<String>, msg: &Msg) {
     if let Ok(text) = serde_json::to_string(msg) {
         let _ = out.send(text);
@@ -1788,7 +1917,74 @@ fn parse_payload_meta(payload: &str) -> (Option<String>, &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::relay_connect_url;
+    use super::{next_frame, relay_connect_url, FrameOutcome};
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn liveness_constants_relationship() {
+        // The deadline must tolerate at least two full ping cycles
+        // (a lost pong or a scheduling stall must not flap the
+        // link), and both must sit in the ranges the incident fix
+        // calls for (ping 20-30 s, deadline 60-90 s).
+        assert!((20..=30).contains(&super::DEFAULT_PING_INTERVAL_S));
+        assert!((60..=90).contains(&super::DEFAULT_READ_DEADLINE_S));
+        assert!(
+            super::DEFAULT_READ_DEADLINE_S >= 2 * super::DEFAULT_PING_INTERVAL_S,
+            "deadline must cover >= 2 ping intervals"
+        );
+    }
+
+    #[tokio::test]
+    async fn deadline_fires_on_silent_peer() {
+        // The incident shape: a peer that never sends anything.
+        // The old loop awaited this forever; the deadline must
+        // declare the connection Dead in bounded time.
+        let mut stream = futures_util::stream::pending::<
+            Result<Message, tokio_tungstenite::tungstenite::Error>,
+        >();
+        let out = next_frame(&mut stream, Duration::from_millis(50)).await;
+        assert!(matches!(out, FrameOutcome::Dead));
+    }
+
+    #[tokio::test]
+    async fn pong_counts_as_liveness_then_silence_kills() {
+        // A Pong resets the wait (Liveness, not dispatch); the
+        // silence after it still trips the deadline.
+        let mut stream = futures_util::stream::iter(vec![Ok::<
+            Message,
+            tokio_tungstenite::tungstenite::Error,
+        >(Message::Pong(Vec::new().into()))])
+        .chain(futures_util::stream::pending());
+        let out = next_frame(&mut stream, Duration::from_millis(500)).await;
+        assert!(matches!(out, FrameOutcome::Liveness));
+        let out = next_frame(&mut stream, Duration::from_millis(50)).await;
+        assert!(matches!(out, FrameOutcome::Dead));
+    }
+
+    #[tokio::test]
+    async fn close_frame_ends_session_promptly() {
+        let mut stream = futures_util::stream::iter(vec![Ok::<
+            Message,
+            tokio_tungstenite::tungstenite::Error,
+        >(Message::Close(None))]);
+        let out = next_frame(&mut stream, Duration::from_secs(60)).await;
+        assert!(matches!(out, FrameOutcome::Closed));
+    }
+
+    #[tokio::test]
+    async fn text_frame_is_dispatched() {
+        let mut stream = futures_util::stream::iter(vec![Ok::<
+            Message,
+            tokio_tungstenite::tungstenite::Error,
+        >(Message::Text("hello".into()))]);
+        let out = next_frame(&mut stream, Duration::from_secs(60)).await;
+        match out {
+            FrameOutcome::Text(t) => assert_eq!(t, "hello"),
+            _ => panic!("expected Text outcome"),
+        }
+    }
 
     #[test]
     fn relay_connect_url_examples() {

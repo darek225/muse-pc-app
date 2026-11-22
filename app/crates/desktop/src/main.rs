@@ -299,6 +299,14 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(120);
+            let ping_interval_s = std::env::var("MUSE_PING_INTERVAL_S")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(link_core::device::DEFAULT_PING_INTERVAL_S);
+            let read_deadline_s = std::env::var("MUSE_READ_DEADLINE_S")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(link_core::device::DEFAULT_READ_DEADLINE_S);
             let cfg = DeviceConfig {
                 relay_url: env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787"),
                 link_id: std::env::var("MUSE_LINK_ID").unwrap_or_default(),
@@ -306,6 +314,8 @@ fn main() {
                 device_name,
                 data_dir,
                 approval_timeout_s,
+                ping_interval_s,
+                read_deadline_s,
             };
             let handle = app.handle().clone();
             let connected = Arc::new(AtomicBool::new(false));
