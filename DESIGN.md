@@ -332,3 +332,13 @@ onto the PC:
   which is Meta's side of the fence. The build targets the
   requirement with the real Muse sign-in and the real Muse chat;
   it never ships a lookalike client or a parallel account system.
+
+
+## Direction: agent-API surface + fast lane (Darek, 2026-11-25)
+
+Darek's call (2026-11-25): the API pattern should be built into Muse PC; it would be an improvement in some cases. Context: Muse PC is slower than an API because every action rides a full agent turn across the relay, with per-step approval boundaries. Scope of the improvement:
+
+- **Local API endpoint in the PC app**: programs on the PC can submit tasks and stream results over a persistent connection, instead of each action being a separate relay round trip.
+- **Fast lane**: requests that do not need the full agent (no memory, tools, or judgment) route to a plain model API and return in API time; anything needing the agent escalates to Muse. Same layering as the continuous-AI design: fast layer answers, deliberative layer thinks.
+- **Batch pre-authorization**: pre-authorized action classes execute locally in batches without waiting on the agent per step (extends the existing input_batch mechanism).
+- **Honest limit**: tasks that need the agent still run at agent-turn speed. This removes transport and orchestration latency, not reasoning latency. No official API key for the Muse runtime exists to expose; this is a bridge built from the app, the relay, and a model API key for the fast lane.
