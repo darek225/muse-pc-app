@@ -362,6 +362,52 @@ pub enum Msg {
         width: u32,
         height: u32,
     },
+    /// Client -> device: subscribe to local-API tasks
+    /// (SPEC_API.md, amended 2026-11-26: the agent IS the API
+    /// backend). The relay broadcasts device frames to all
+    /// clients on the link; subscribing tells the device an agent
+    /// is listening and willing to answer ApiTask frames. Clients
+    /// re-send periodically as a lease heartbeat. A request frame:
+    /// signed while a client key is pinned, like every request.
+    ApiSubscribe {
+        id: String,
+    },
+    /// Device -> clients: a local-API prompt routed to the agent
+    /// (SPEC_API.md). `depth` is "fast" (single lightweight agent
+    /// pass) or "full" (full agent turn); same backend, two
+    /// depths. Any subscribed client may answer; the answering
+    /// stream is ApiChunk frames closed by one ApiResult with the
+    /// same id.
+    ApiTask {
+        id: String,
+        prompt: String,
+        depth: String,
+    },
+    /// Client -> device: one streamed chunk of the agent's
+    /// answer to an ApiTask. The device forwards it to the
+    /// waiting local API caller as it arrives. A request frame
+    /// (signed while pinned).
+    ApiChunk {
+        id: String,
+        text: String,
+    },
+    /// Client -> device: the agent escalates a depth="fast" task
+    /// to a full turn, mid-answer, under the SAME task id
+    /// (SPEC_API.md). The device notifies the local caller
+    /// (`escalated`) and keeps streaming the task. A request
+    /// frame (signed while pinned).
+    ApiEscalate {
+        id: String,
+    },
+    /// Client -> device: the agent's final frame for an ApiTask,
+    /// closing the stream. `text`, when present, is delivered to
+    /// the local caller as a final chunk before completion. A
+    /// request frame (signed while pinned).
+    ApiResult {
+        id: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

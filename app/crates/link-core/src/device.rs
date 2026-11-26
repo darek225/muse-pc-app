@@ -134,6 +134,16 @@ pub fn relay_connect_url(relay_url: &str, link_id: &str) -> String {
     }
 }
 
+/// Outcome of a fully executed batch (batch_core): one result
+/// per EXECUTED step, plus the failing index and its error when
+/// execution stopped early.
+#[derive(Debug, Clone)]
+pub struct BatchOutcome {
+    pub results: Vec<crate::protocol::StepResult>,
+    pub failed_index: Option<usize>,
+    pub error: Option<String>,
+}
+
 /// A pending approval as exposed to local surfaces (Tauri).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PendingApproval {
@@ -170,7 +180,35 @@ pub struct Device {
     key_events_audited: AtomicBool,
     procs: Arc<ProcRegistry>,
     mcp: Arc<McpHost>,
+    /// Local-API task waiters (SPEC_API.md): api task id -> the
+    /// channel the agent's ApiChunk / ApiEscalate / ApiResult
+    /// frames stream into. The API server registers here before
+    /// the ApiTask frame goes out.
+    api_waiters: Mutex<HashMap<String, mpsc::UnboundedSender<ApiEvent>>>,
+    /// Lease expiry of the most recent ApiSubscribe (an agent is
+    /// considered subscribed until this instant; subscribers
+    /// heartbeat well inside it). Informational: task success is
+    /// decided by agent frames arriving, not by the lease.
+    api_subscribed_until: Mutex<Option<std::time::Instant>>,
 }
+
+/// One agent-side event for a local-API task, delivered to the
+/// waiting endpoint connection in arrival order.
+#[derive(Debug, Clone)]
+pub enum ApiEvent {
+    /// A streamed answer chunk (ApiChunk frame).
+    Chunk(String),
+    /// The agent escalated this task to a full turn (ApiEscalate
+    /// frame); the stream continues under the same task id.
+    Escalate,
+    /// The final frame (ApiResult): optional trailing text,
+    /// delivered as a last chunk before the task completes.
+    Done(Option<String>),
+}
+
+/// How long an ApiSubscribe lease lasts. Subscribing clients
+/// re-send at least twice per lease (the CLI heartbeats at 30 s).
+pub const API_SUBSCRIBE_LEASE_S: u64 = 90;
 
 /// Device Ed25519 keypair (DESIGN s6): loaded from
 /// data_dir/device.key (hex, 32 secret bytes) or generated and
@@ -247,6 +285,8 @@ impl Device {
             key_events_audited: AtomicBool::new(false),
             procs: ProcRegistry::new(),
             mcp,
+            api_waiters: Mutex::new(HashMap::new()),
+            api_subscribed_until: Mutex::new(None),
         });
         (device.events)(DeviceEvent::PairingCode { code: pairing_code });
         Ok(device)
@@ -305,6 +345,120 @@ impl Device {
             .record(actor, "set_paused", &paused.to_string())
             .await;
         (self.events)(DeviceEvent::PausedChanged { paused });
+    }
+
+    // ----- local API surface (SPEC_API.md) -----
+
+    /// The device data dir (config files, audit log, keys).
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.cfg.data_dir
+    }
+
+    /// The device audit log (shared with the API server, which
+    /// records endpoint events in the same JSONL).
+    pub fn audit_log(&self) -> Arc<AuditLog> {
+        self.audit.clone()
+    }
+
+    /// Whether an agent subscription lease is currently live.
+    pub async fn api_subscriber_live(&self) -> bool {
+        match *self.api_subscribed_until.lock().await {
+            Some(until) => until > std::time::Instant::now(),
+            None => false,
+        }
+    }
+
+    /// Record an ApiSubscribe: refresh the lease and audit it.
+    async fn api_subscribe(&self, id: &str) {
+        *self.api_subscribed_until.lock().await =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(API_SUBSCRIBE_LEASE_S));
+        let _ = self
+            .audit
+            .record(
+                "client",
+                "api_subscribe",
+                &format!("id={id} lease_s={API_SUBSCRIBE_LEASE_S}"),
+            )
+            .await;
+    }
+
+    /// Deliver one agent event to a task waiter. Returns true
+    /// when a waiter was matched. The waiter is dropped on Done.
+    /// Chunk/escalate text is never audited (length only), the
+    /// same rule as prompt text.
+    async fn api_deliver(&self, id: &str, event: ApiEvent) -> bool {
+        let (action, len, is_done) = match &event {
+            ApiEvent::Chunk(t) => ("api_chunk", t.len(), false),
+            ApiEvent::Escalate => ("api_escalate", 0, false),
+            ApiEvent::Done(t) => ("api_result", t.as_deref().map_or(0, str::len), true),
+        };
+        let waiter = {
+            let mut waiters = self.api_waiters.lock().await;
+            if is_done {
+                waiters.remove(id)
+            } else {
+                waiters.get(id).cloned()
+            }
+        };
+        let matched = waiter.is_some();
+        let _ = self
+            .audit
+            .record(
+                "client",
+                action,
+                &format!("id={id} len={len} matched={matched}"),
+            )
+            .await;
+        match waiter {
+            Some(tx) => tx.send(event).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Drop a task waiter without completing it (the endpoint
+    /// gave up waiting, e.g. no agent event inside the timeout).
+    pub async fn api_cancel_task(&self, id: &str) {
+        self.api_waiters.lock().await.remove(id);
+    }
+
+    /// Route one local-API prompt to a subscribed agent
+    /// (SPEC_API.md): register the waiter, broadcast the ApiTask
+    /// frame on the current relay session, and return the event
+    /// stream the agent's frames will arrive on. The endpoint
+    /// applies the no-agent timeout to the FIRST event: no
+    /// subscriber, or a subscriber that never replies — the
+    /// transport cannot distinguish the two and the spec names
+    /// both `no_agent_subscribed`.
+    pub async fn api_run_task(
+        &self,
+        id: &str,
+        prompt: &str,
+        depth: &str,
+    ) -> mpsc::UnboundedReceiver<ApiEvent> {
+        let (tx, rx) = mpsc::unbounded_channel::<ApiEvent>();
+        self.api_waiters
+            .lock()
+            .await
+            .insert(id.to_string(), tx);
+        let _ = self
+            .audit
+            .record(
+                "device",
+                "api_task",
+                &format!("id={id} depth={depth} len={}", prompt.len()),
+            )
+            .await;
+        if let Some(out) = self.out_sender.lock().await.clone() {
+            send(
+                &out,
+                &Msg::ApiTask {
+                    id: id.to_string(),
+                    prompt: prompt.to_string(),
+                    depth: depth.to_string(),
+                },
+            );
+        }
+        rx
     }
 
     // ----- tiers -----
@@ -971,6 +1125,18 @@ impl Device {
                     dev.input_batch_task(id, steps, out).await;
                 });
             }
+            Msg::ApiSubscribe { id } => {
+                self.api_subscribe(&id).await;
+            }
+            Msg::ApiChunk { id, text } => {
+                self.api_deliver(&id, ApiEvent::Chunk(text)).await;
+            }
+            Msg::ApiEscalate { id } => {
+                self.api_deliver(&id, ApiEvent::Escalate).await;
+            }
+            Msg::ApiResult { id, text } => {
+                self.api_deliver(&id, ApiEvent::Done(text)).await;
+            }
             _ => {}
         }
     }
@@ -1614,27 +1780,52 @@ impl Device {
         steps: Vec<crate::protocol::BatchStep>,
         out: mpsc::UnboundedSender<String>,
     ) {
+        let mut noop = |_: usize, _: &crate::protocol::StepResult| {};
+        match self.batch_core(&id, &steps, &out, &mut noop).await {
+            Ok(outcome) => {
+                send(
+                    &out,
+                    &Msg::InputBatchDone {
+                        id,
+                        results: outcome.results,
+                        failed_index: outcome.failed_index,
+                        error: outcome.error,
+                    },
+                );
+            }
+            Err(reason) => {
+                self.refuse(&out, &id, reason).await;
+            }
+        }
+    }
+
+    /// The shared batch path (relay input_batch and the local
+    /// API endpoint): validate the whole batch, take ONE gate for
+    /// it, then execute locally and sequentially with no per-step
+    /// gating, stopping at the first failing step. Err(reason)
+    /// means refused BEFORE any step executed (validation or
+    /// gate); the caller renders the refusal in its own protocol.
+    /// `on_step` fires after each executed step.
+    async fn batch_core(
+        &self,
+        id: &str,
+        steps: &[crate::protocol::BatchStep],
+        out: &mpsc::UnboundedSender<String>,
+        on_step: &mut (dyn FnMut(usize, &crate::protocol::StepResult) + Send),
+    ) -> Result<BatchOutcome, String> {
         use crate::protocol::BatchStep;
         // Pre-validate the whole batch: an approval never covers
         // a batch the device would refuse to run (step cap, wait
         // cap, per-step shapes). Refused before any approval.
-        if let Err(e) = crate::gui::validate_batch(&steps) {
-            self.refuse(&out, &id, e).await;
-            return;
-        }
+        crate::gui::validate_batch(steps)?;
         // ONE approval for the whole batch; the detail is the
         // digest (type steps are char counts, never text).
-        let digest = crate::gui::batch_digest(&steps, &|sid, n| {
+        let digest = crate::gui::batch_digest(steps, &|sid, n| {
             crate::gui::snapshot_descriptor(sid, n)
         });
         let detail = format!("batch ({} steps): {}", steps.len(), digest);
-        if let Err(reason) = self
-            .gate_approval(Capability::Gui, &id, &detail, &out)
-            .await
-        {
-            self.refuse(&out, &id, reason).await;
-            return;
-        }
+        self.gate_approval(Capability::Gui, id, &detail, out)
+            .await?;
         // Execute locally, sequentially, no per-step round trip
         // or gating. Stop at the first failing step.
         let mut results: Vec<crate::protocol::StepResult> = Vec::new();
@@ -1659,20 +1850,25 @@ impl Device {
                     None => Err("unhandled batch step".into()),
                 },
             };
-            match r {
-                Ok(()) => results.push(crate::protocol::StepResult {
+            let sr = match r {
+                Ok(()) => crate::protocol::StepResult {
                     ok: true,
                     error: None,
-                }),
+                },
                 Err(e) => {
-                    results.push(crate::protocol::StepResult {
-                        ok: false,
-                        error: Some(e.clone()),
-                    });
                     failed_index = Some(i);
-                    error = Some(e);
-                    break;
+                    error = Some(e.clone());
+                    crate::protocol::StepResult {
+                        ok: false,
+                        error: Some(e),
+                    }
                 }
+            };
+            let failed = !sr.ok;
+            on_step(i, &sr);
+            results.push(sr);
+            if failed {
+                break;
             }
         }
         let done = results.iter().filter(|r| r.ok).count();
@@ -1684,15 +1880,34 @@ impl Device {
                 &format!("{detail} | done={done} failed_index={failed_index:?}"),
             )
             .await;
-        send(
-            &out,
-            &Msg::InputBatchDone {
-                id,
-                results,
-                failed_index,
-                error,
-            },
-        );
+        Ok(BatchOutcome {
+            results,
+            failed_index,
+            error,
+        })
+    }
+
+    /// Run a batch for the local API endpoint (SPEC_API.md):
+    /// identical validation, gating, and execution to the relay
+    /// input_batch path (batch_core); per-step results stream to
+    /// `on_step` as they land. When the device is connected, the
+    /// session's out channel carries any approval frames; when
+    /// offline a sink channel stands in and approvals resolve
+    /// through local surfaces only (the console event fires
+    /// either way).
+    pub async fn api_run_batch(
+        &self,
+        id: &str,
+        steps: Vec<crate::protocol::BatchStep>,
+        on_step: &mut (dyn FnMut(usize, &crate::protocol::StepResult) + Send),
+    ) -> Result<BatchOutcome, String> {
+        match self.out_sender.lock().await.clone() {
+            Some(out) => self.batch_core(id, &steps, &out, on_step).await,
+            None => {
+                let (sink, _rx) = mpsc::unbounded_channel::<String>();
+                self.batch_core(id, &steps, &sink, on_step).await
+            }
+        }
     }
 
     async fn screenshot_task(
@@ -1818,6 +2033,10 @@ fn is_request_msg(msg: &Msg) -> bool {
             | Msg::InputBatch { .. }
             | Msg::WindowList { .. }
             | Msg::WindowRaise { .. }
+            | Msg::ApiSubscribe { .. }
+            | Msg::ApiChunk { .. }
+            | Msg::ApiEscalate { .. }
+            | Msg::ApiResult { .. }
     )
 }
 
@@ -1841,6 +2060,10 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::Input { id, .. }
         | Msg::WindowList { id }
         | Msg::WindowRaise { id, .. }
+        | Msg::ApiSubscribe { id }
+        | Msg::ApiChunk { id, .. }
+        | Msg::ApiEscalate { id }
+        | Msg::ApiResult { id, .. }
         | Msg::InputBatch { id, .. } => Some(id),
         _ => None,
     }
@@ -1902,6 +2125,11 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::ClientKey { .. } => "client_key",
         Msg::PairingCompleted => "pairing_completed",
         Msg::PairingCode { .. } => "pairing_code",
+        Msg::ApiSubscribe { .. } => "api_subscribe",
+        Msg::ApiTask { .. } => "api_task",
+        Msg::ApiChunk { .. } => "api_chunk",
+        Msg::ApiEscalate { .. } => "api_escalate",
+        Msg::ApiResult { .. } => "api_result",
     }
 }
 
