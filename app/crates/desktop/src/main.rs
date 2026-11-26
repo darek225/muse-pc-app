@@ -352,6 +352,15 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 runner.run().await;
             });
+            // Local agent-API endpoint (SPEC_API.md): local
+            // programs submit tasks to the same device runtime
+            // over 127.0.0.1; config in the data dir (api.json).
+            // api::start tokio::spawns the server, so it must be
+            // called from inside the async runtime, not setup.
+            let api_device = device.clone();
+            tauri::async_runtime::spawn(async move {
+                let _api_server = link_core::api::start(api_device);
+            });
             // Tray: status + pause + quit (Phase 1 kill switch surface).
             let toggle_item =
                 MenuItem::with_id(app, "toggle_pause", "Pause / Resume link", true, None::<&str>)?;
