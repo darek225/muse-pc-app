@@ -30,6 +30,8 @@
 //! request frame after the Hello is sent inside a signed envelope
 //! the device verifies against that pin.
 
+mod api_listen;
+
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use link_core::protocol::{Decision, Msg};
@@ -73,7 +75,13 @@ usage: muse-link <subcommand> ...
   input scroll <x> <y> <delta>
   input-batch <file.json>  run a batch of input/uia steps from a JSON file
   shot [out.png] [--max-width N]
-                           save a device screenshot PNG";
+                           save a device screenshot PNG
+  api-listen               subscribe as the agent for local-API
+                           tasks (SPEC_API.md): prints each task;
+                           stdin lines are answer chunks for the
+                           current task, a line with only . ends
+                           it, /escalate escalates it to a full
+                           turn; runs until stdin EOF";
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.into())
@@ -880,6 +888,14 @@ async fn main() -> Result<()> {
                     _ => {}
                 }
             }
+        }
+        "api-listen" => {
+            // The one long-lived command: it owns the stream and
+            // stdin until EOF (see api_listen.rs). `next` (the
+            // pre-polled frame future) is dropped to release its
+            // borrow of the stream.
+            drop(next);
+            api_listen::run(&send, stream, pending).await
         }
         other => anyhow::bail!("unknown subcommand: {other}"),
     };
