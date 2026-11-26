@@ -50,6 +50,9 @@ async fn main() -> Result<()> {
             eprintln!("[device] {ev:?}");
         }),
     )?;
+    // Local agent-API endpoint (SPEC_API.md): serves programs on
+    // this machine from the same device runtime.
+    let _api_server = link_core::api::start(device.clone());
     device.run().await;
     Ok(())
 }

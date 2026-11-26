@@ -2,6 +2,7 @@
 //! file services. Shared by the Tauri app (product) and the headless
 //! agent (dev harness). Design: ../DESIGN.md (Phase 1, A3/A5/A10).
 
+pub mod api;
 pub mod audit;
 pub mod device;
 pub mod keys;
