@@ -116,13 +116,33 @@ event; the nosub leg was re-run foreground via exec and
 completed — transcript in C:\Users\darek\muse-pc-jobs\
 proof-api.log and proof-nosub.log on the PC.)
 
-### 9. Real-agent round trip — PARENT-VERIFY
-Not run by the builder, by design. `muse-link api-listen` is
-built, suite-proven with a scripted operator over a FIFO
-(A8/A9/A10), and ready for the parent to operate against the
-deployed build: subscribe with api-listen, submit a prompt
-from a PC-local client, answer it as the agent, and record the
-transcript here before merging.
+### 9. Real-agent round trip — PASS (parent-performed, 2026-11-26)
+Performed by the parent against the deployed build on
+DAREK225: the parent subscribed with the branch-built
+`muse-link api-listen` over the production relay, a PC-local
+client (tests/protocol/api_client.js, run on the PC, token
+from the data dir) submitted the prompt, and the parent
+answered it live as the agent in 3 chunks. PC-side transcript
+(C:\Users\darek\muse-pc-jobs\crit9.log):
+
+    RECV 29 {"agent_subscribed":true,"api":"muse-pc-api","type":"ready","version":1}
+    RECV 15167 {"id":"crit9","text":"17 + 25 is 42, ","type":"chunk"}
+    RECV 15208 {"id":"crit9","text":"and the capital of France ","type":"chunk"}
+    RECV 15208 {"id":"crit9","text":"is Paris.","type":"chunk"}
+    RECV 15209 {"chunks":3,"depth":"fast","escalated":false,"first_chunk_ms":15137,"id":"crit9","kind":"prompt","total_ms":15179,"type":"done"}
+    RESULT prompt ok
+
+Prompt: "Answer in one sentence: what is 17 + 25, and what is
+the capital of France?" (lane=fast, depth asserted "fast" on
+the done frame; reassembled answer exactly "17 + 25 is 42,
+and the capital of France is Paris."). Two earlier attempts
+expired at the 30 s first-frame window (one cut by a runtime
+service restart that killed the subscriber, one by parent
+tool-call latency between submit and answer); the passing run
+answered at +15.1 s. Design note: the 30 s first-frame window
+is workable for the fast lane but tight for a full agent turn;
+the full lane may want a longer window or an early "working"
+chunk. Not a criterion failure; recorded for the next spec.
 
 ### 10. No collateral changes — PASS with one documented mechanism
 Before (2026-11-26 01:18:19 ET) vs after (01:22:06 ET),
