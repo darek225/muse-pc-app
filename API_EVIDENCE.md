@@ -165,4 +165,4 @@ SHA-256 over the PC data dir:
 ## Gate summary
 link-core unit tests 25/25; API protocol suite 13/13; liveness
 suite 4/4; Windows CI run 45765370539 success; live proof
-complete except criterion 9 (PARENT-VERIFY).
+complete, criterion 9 PASS (parent-performed round trip).
