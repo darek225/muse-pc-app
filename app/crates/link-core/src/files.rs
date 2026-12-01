@@ -25,12 +25,17 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return decode_utf16(&bytes[2..], false, "UTF-16BE");
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return Ok(s.to_string());
-    }
-    // Not valid UTF-8: try the UTF-16 null-byte heuristic. In
+    // NUL bytes never appear in real UTF-8 text, but UTF-16LE
+    // ASCII text is full of them AND is itself valid UTF-8 byte
+    // by byte, so content containing NULs must try the UTF-16
+    // null-byte pattern BEFORE the UTF-8 accept below. In
     // UTF-16LE text the high byte of each ASCII-heavy unit is 0
     // (nulls at odd offsets); in UTF-16BE, at even offsets.
+    if !bytes.contains(&0) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return Ok(s.to_string());
+        }
+    }
     if bytes.len() >= 4 && bytes.len() % 2 == 0 {
         let pairs = bytes.len() / 2;
         let odd_nulls = (0..pairs).filter(|&i| bytes[2 * i + 1] == 0).count();
@@ -41,6 +46,11 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
         if even_nulls * 3 > pairs && odd_nulls == 0 {
             return decode_utf16(bytes, false, "UTF-16BE (no BOM)");
         }
+    }
+    // Last resort: valid UTF-8 that merely contains a stray NUL
+    // and matches neither UTF-16 pattern keeps the old behavior.
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.to_string());
     }
     anyhow::bail!(
         "file is not valid UTF-8 text and does not look like UTF-16 \
@@ -129,6 +139,14 @@ mod tests {
             let got = read_file(p.to_str().unwrap()).await.unwrap();
             assert_eq!(got, text, "case {name} must read back byte-identical as text");
         }
+        // Trap case: UTF-16LE text whose bytes are ALL < 0x80 is
+        // itself valid UTF-8 byte by byte; it must still decode
+        // as UTF-16, not pass through with embedded NULs.
+        let trap = "plain ascii status: OK \u{2713}\n";
+        let p = dir.join("utf16le-trap.txt");
+        tokio::fs::write(&p, utf16_bytes(trap, true, false)).await.unwrap();
+        let got = read_file(p.to_str().unwrap()).await.unwrap();
+        assert_eq!(got, trap, "all-ASCII-byte UTF-16LE must decode as UTF-16");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
