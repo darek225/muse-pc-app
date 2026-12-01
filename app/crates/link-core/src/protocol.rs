@@ -62,6 +62,13 @@ pub enum Msg {
         #[serde(default)]
         id: Option<String>,
         message: String,
+        /// Machine-readable failure class (B4): lets a client tell
+        /// a signature refusal ("bad_signature" /
+        /// "unsigned_request") apart from other errors and from a
+        /// device that is simply offline. Absent on older peers
+        /// and on errors that carry no class.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     Ping,
     Pong,
@@ -122,6 +129,14 @@ pub enum Msg {
         paused: bool,
         device_name: String,
         os: String,
+        /// Recent link connection events from the device's
+        /// rolling connection log (F1), oldest first, formatted
+        /// "<ts_ms> <event> <reason>". Additive and optional:
+        /// older devices omit it, older clients ignore it. Only
+        /// `muse-link health` renders it; `state` output is
+        /// unchanged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent_events: Vec<String>,
     },
     /// Control: pause or resume the link (kill switch). Enforced by
     /// the device core, audited on the device.
