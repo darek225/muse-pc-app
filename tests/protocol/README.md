@@ -55,6 +55,8 @@ cleans up its processes on exit.
 | Windows (6) | `BIN=$BIN bash run_tests_windows.sh` | same | Window ops Linux contract: gating, audit descriptors, clean platform errors, help |
 | WSS (5) | `BIN=$BIN MUSE_RELAY_URL=wss bash run_tests_wss.sh` | `MUSE_RELAY_URL` must be a `wss://` URL; the value `wss` selects the production relay | Live pairing + signed exec against the production Cloudflare relay; no rustls CryptoProvider panic |
 | CF (21) | `bash run_tests_cf.sh` | Node + npm (installs `cloud-relay/` deps if missing) | The Cloudflare Worker relay suite in `cloud-relay/tests/run.mjs` against local `wrangler dev`: pairing, TOFU, queueing, restart + pairing-code persistence (incl. rotated-code persistence, C5) |
+| API (15) | `BIN=$BIN bash run_tests_api.sh` | agent runs with shortened first-frame windows | Local agent-API: bind/auth, batches, escalation, depth routing, audit hygiene, B2 per-depth first-frame windows (A12/A13) |
+| Hardening (12) | `BIN=$BIN bash run_tests_hardening.sh` | — | 2026-11-30 hardening pass: B1 UTF-16 device reads, B3 CLI arg misuse + stdin write, B4 bad_signature vs device_offline error classes, F1 `muse-link health` + device connection log |
 
 The WSS suite is env-gated: with `MUSE_RELAY_URL` unset or not a
 `wss://` URL it prints five `SKIP:` lines, a SKIPPED note, and a

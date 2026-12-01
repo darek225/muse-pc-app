@@ -39,9 +39,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_API_PORT: u16 = 58742;
 pub const DEFAULT_AGENT_TIMEOUT_S: u64 = 30;
+/// B2: the full lane runs a complete agent turn before its first
+/// chunk; 30 s proved too tight in live use (API_EVIDENCE.md).
+/// The full lane gets its own, longer first-frame window.
+pub const DEFAULT_AGENT_TIMEOUT_FULL_S: u64 = 120;
 /// Env overrides (MUSE_PING_INTERVAL_S precedent).
 pub const PORT_ENV: &str = "MUSE_API_PORT";
 pub const AGENT_TIMEOUT_ENV: &str = "MUSE_API_AGENT_TIMEOUT_S";
+pub const AGENT_TIMEOUT_FULL_ENV: &str = "MUSE_API_AGENT_TIMEOUT_FULL_S";
 
 /// api.json as stored in the device data dir. Every field is
 /// optional; a missing or malformed file yields the defaults.
@@ -58,6 +63,10 @@ pub struct ApiConfig {
     /// submit before answering `no_agent_subscribed`.
     #[serde(default)]
     pub agent_timeout_s: Option<u64>,
+    /// Same window for depth=full tasks (B2). Defaults to
+    /// DEFAULT_AGENT_TIMEOUT_FULL_S when unset.
+    #[serde(default)]
+    pub agent_timeout_full_s: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -71,6 +80,7 @@ impl Default for ApiConfig {
             port: None,
             preauthorized_kinds: None,
             agent_timeout_s: None,
+            agent_timeout_full_s: None,
         }
     }
 }
@@ -91,6 +101,11 @@ impl ApiConfig {
                 cfg.agent_timeout_s = Some(t);
             }
         }
+        if let Ok(t) = std::env::var(AGENT_TIMEOUT_FULL_ENV) {
+            if let Ok(t) = t.parse::<u64>() {
+                cfg.agent_timeout_full_s = Some(t);
+            }
+        }
         cfg
     }
 
@@ -108,6 +123,7 @@ impl ApiConfig {
             "port": DEFAULT_API_PORT,
             "preauthorized_kinds": ["wait", "scroll"],
             "agent_timeout_s": DEFAULT_AGENT_TIMEOUT_S,
+            "agent_timeout_full_s": DEFAULT_AGENT_TIMEOUT_FULL_S,
         })
         .to_string();
         let _ = std::fs::write(&path, text);
@@ -119,6 +135,20 @@ impl ApiConfig {
 
     pub fn agent_timeout(&self) -> Duration {
         Duration::from_secs(self.agent_timeout_s.unwrap_or(DEFAULT_AGENT_TIMEOUT_S))
+    }
+
+    /// First-frame window for a task of the given depth (B2):
+    /// depth=full waits on a whole agent turn and gets the longer
+    /// full-lane window; every other depth uses the fast window.
+    pub fn agent_timeout_for(&self, depth: &str) -> Duration {
+        if depth == "full" {
+            Duration::from_secs(
+                self.agent_timeout_full_s
+                    .unwrap_or(DEFAULT_AGENT_TIMEOUT_FULL_S),
+            )
+        } else {
+            self.agent_timeout()
+        }
     }
 
     /// The effective pre-authorized step-kind set. Default:
@@ -587,7 +617,7 @@ async fn run_prompt(
     let mut first = true;
     loop {
         let event = if first {
-            match tokio::time::timeout(cfg.agent_timeout(), rx.recv()).await {
+            match tokio::time::timeout(cfg.agent_timeout_for(depth), rx.recv()).await {
                 Ok(Some(ev)) => ev,
                 _ => {
                     device.api_cancel_task(id).await;
@@ -776,6 +806,36 @@ mod tests {
         assert_eq!(
             cfg.agent_timeout(),
             Duration::from_secs(DEFAULT_AGENT_TIMEOUT_S)
+        );
+    }
+
+    #[test]
+    fn full_lane_first_frame_window_is_longer_and_configurable() {
+        // B2: defaults are fast=30s, full=120s.
+        let cfg = ApiConfig::default();
+        assert_eq!(
+            cfg.agent_timeout_for("fast"),
+            Duration::from_secs(DEFAULT_AGENT_TIMEOUT_S)
+        );
+        assert_eq!(
+            cfg.agent_timeout_for("full"),
+            Duration::from_secs(DEFAULT_AGENT_TIMEOUT_FULL_S)
+        );
+        assert!(cfg.agent_timeout_for("full") > cfg.agent_timeout_for("fast"));
+        // api.json can tune each lane independently.
+        let cfg: ApiConfig = serde_json::from_str(
+            r#"{"agent_timeout_s": 3, "agent_timeout_full_s": 8}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.agent_timeout_for("fast"), Duration::from_secs(3));
+        assert_eq!(cfg.agent_timeout_for("full"), Duration::from_secs(8));
+        // An old api.json without the new field still parses and
+        // falls back to the full-lane default.
+        let cfg: ApiConfig =
+            serde_json::from_str(r#"{"agent_timeout_s": 3}"#).unwrap();
+        assert_eq!(
+            cfg.agent_timeout_for("full"),
+            Duration::from_secs(DEFAULT_AGENT_TIMEOUT_FULL_S)
         );
     }
 }

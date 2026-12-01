@@ -696,6 +696,7 @@ impl Device {
             &Msg::Error {
                 id: Some(id.to_string()),
                 message: reason,
+                code: None,
             },
         );
     }
@@ -723,12 +724,16 @@ impl Device {
             .await;
         loop {
             match self.serve_once().await {
-                Ok(()) => (self.events)(DeviceEvent::Disconnected),
+                Ok(()) => {
+                    crate::health::record(&self.cfg.data_dir, "disconnected", "session closed");
+                    (self.events)(DeviceEvent::Disconnected)
+                }
                 Err(e) => {
                     let _ = self
                         .audit
                         .record("device", "link_error", &e.to_string())
                         .await;
+                    crate::health::record(&self.cfg.data_dir, "disconnected", &e.to_string());
                     (self.events)(DeviceEvent::Disconnected);
                 }
             }
@@ -805,6 +810,7 @@ impl Device {
             .audit
             .record("device", "link_connected", &self.cfg.relay_url)
             .await;
+        crate::health::record(&self.cfg.data_dir, "connected", "");
         (self.events)(DeviceEvent::Connected);
         // Read loop with a liveness deadline (see the constants at
         // DeviceConfig): every frame, data or control, proves the
@@ -938,11 +944,22 @@ impl Device {
             id: id.clone(),
             reason: reason.to_string(),
         });
+        // B4: the refusal carries a machine-readable class so the
+        // client can tell "your key no longer matches the pin"
+        // apart from a device that is simply offline (in the
+        // 2026-11-27 re-pair incident the two were
+        // indistinguishable from the client side).
+        let code = if reason.contains("unsigned") {
+            "unsigned_request"
+        } else {
+            "bad_signature"
+        };
         send(
             out,
             &Msg::Error {
                 id,
                 message: reason.to_string(),
+                code: Some(code.to_string()),
             },
         );
     }
@@ -961,6 +978,7 @@ impl Device {
                         paused: self.state.is_paused(),
                         device_name: self.cfg.device_name.clone(),
                         os: std::env::consts::OS.to_string(),
+                        recent_events: crate::health::recent(&self.cfg.data_dir, 10),
                     },
                 );
             }
@@ -1235,6 +1253,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e.to_string(),
+                    code: None,
                 },
             ),
         }
@@ -1271,6 +1290,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e.to_string(),
+                    code: None,
                 },
             ),
         }
@@ -1296,6 +1316,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e.to_string(),
+                    code: None,
                 },
             ),
         }
@@ -1325,6 +1346,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e,
+                    code: None,
                 },
             ),
         }
@@ -1446,6 +1468,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e,
+                    code: None,
                 },
             ),
         }
@@ -1498,6 +1521,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: "no mcp servers configured".into(),
+                    code: None,
                 },
             );
             return;
@@ -1512,6 +1536,7 @@ impl Device {
                 &Msg::Error {
                     id: Some(id),
                     message: e.to_string(),
+                    code: None,
                 },
             ),
         }
@@ -1542,7 +1567,7 @@ impl Device {
                     .audit
                     .record("device", "gui_error", &format!("kind=window_list msg={e}"))
                     .await;
-                send(&out, &Msg::Error { id: Some(id), message: e });
+                send(&out, &Msg::Error { id: Some(id), message: e, code: None });
             }
         }
     }
@@ -1595,7 +1620,7 @@ impl Device {
                     .audit
                     .record("device", "gui_error", &format!("kind=window_raise msg={e}"))
                     .await;
-                send(&out, &Msg::Error { id: Some(id), message: e });
+                send(&out, &Msg::Error { id: Some(id), message: e, code: None });
             }
         }
     }
@@ -1650,6 +1675,7 @@ impl Device {
                     &Msg::Error {
                         id: Some(id),
                         message: e,
+                        code: None,
                     },
                 );
             }
@@ -1700,6 +1726,7 @@ impl Device {
                     &Msg::Error {
                         id: Some(id),
                         message: e,
+                        code: None,
                     },
                 );
             }
@@ -1768,6 +1795,7 @@ impl Device {
                     &Msg::Error {
                         id: Some(id),
                         message: e,
+                        code: None,
                     },
                 );
             }
@@ -1960,6 +1988,7 @@ impl Device {
                     &Msg::Error {
                         id: Some(id),
                         message: e,
+                        code: None,
                     },
                 );
             }

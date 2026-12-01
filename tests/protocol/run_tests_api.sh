@@ -6,7 +6,8 @@
 # to the local endpoint, and the shipped `muse-link api-listen`
 # driven over a FIFO as the scripted agent subscriber. The agent
 # runs with MUSE_API_AGENT_TIMEOUT_S=3 so the no-subscriber path
-# resolves fast.
+# resolves fast. B2: MUSE_API_AGENT_TIMEOUT_FULL_S=8 gives the
+# full lane a longer first-frame window; A12/A13 cover it.
 #
 # Checks: A1 bind is 127.0.0.1 only; A2 wrong token rejected, no
 # ready; A3 auth ok, ready reports agent_subscribed=false; A4
@@ -63,6 +64,7 @@ echo $! > "$DIR/relay.pid"
 env MUSE_RELAY_URL="ws://127.0.0.1:$RPORT" MUSE_LINK_ID="$LINK" \
   MUSE_AGENT_DATA="$DIR/data" \
   MUSE_API_PORT="$APORT" MUSE_API_AGENT_TIMEOUT_S=3 \
+  MUSE_API_AGENT_TIMEOUT_FULL_S=8 \
   "$BIN/agent" > "$DIR/agent.log" 2>&1 &
 echo $! > "$DIR/agent.pid"
 
@@ -222,6 +224,35 @@ depth_row() { # lane-arg id want-depth label
 depth_row fast depthfast fast "lane=fast"
 depth_row full depthfull full "lane=full"
 depth_row "" depthauto fast "lane omitted (auto)"
+
+# A12 (B2): a full-lane task whose first chunk arrives after the
+# 3 s fast window (here: 5 s) still completes, because depth=full
+# uses the longer full-lane first-frame window (8 s in this suite).
+client --scenario prompt --id slowfull \
+  --prompt "SUITEPROMPTMARKER slow full lane" --lane full \
+  --expect "slow answer" --escalated false --timeout 30000 \
+  > "$DIR/a12.out" 2>&1 &
+CPID=$!
+if wait_line "$DIR/listen.out" "current slowfull" 75; then
+  sleep 5
+  printf 'slow answer\n' >&7
+  printf '.\n' >&7
+fi
+wait $CPID
+if grep -q "RESULT prompt ok" "$DIR/a12.out"; then
+  ok "A12 full-lane first frame at 5s (past the 3s fast window) completes"
+else
+  bad "A12 full-lane first frame at 5s (past the 3s fast window) completes (see $DIR/a12.out)"
+fi
+
+# A13 (B2): a full-lane task whose subscriber never answers still
+# times out with no_agent_subscribed (the window is longer, not
+# infinite). The subscriber stays connected but silent.
+if client --scenario prompt-nosub --id deadfull --lane full --prompt "SUITEPROMPTMARKER dead full lane" --timeout 25000 > "$DIR/a13.out" 2>&1 && grep -q "RESULT prompt-nosub ok" "$DIR/a13.out"; then
+  ok "A13 silent full-lane task still times out with no_agent_subscribed"
+else
+  bad "A13 silent full-lane task still times out with no_agent_subscribed (see $DIR/a13.out)"
+fi
 
 # A11: audit hygiene.
 AUDIT="$DIR/data/audit.jsonl"
