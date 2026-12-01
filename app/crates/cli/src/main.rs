@@ -3,8 +3,10 @@
 //!   muse-link exec <cmd...>        run on the device, stream output
 //!   muse-link read <path>          print a device file
 //!   muse-link write <path> <file>  write a local file to the device
+//!                                  (<file> may be - for stdin)
 //!   muse-link list <path>          list a device directory
 //!   muse-link state                device + link state
+//!   muse-link health               state + recent connection events
 //!   muse-link pause | resume       kill switch
 //!   muse-link approve [--always] <approval_id>
 //!   muse-link deny <approval_id>
@@ -43,8 +45,10 @@ usage: muse-link <subcommand> ...
   exec <cmd...>            run on the device, stream output
   read <path>              print a device file
   write <path> <file>      write a local file to the device
+                           (<file> may be - to read stdin)
   list <path>              list a device directory
   state                    device + link state
+  health                   state + recent link connection events
   pause | resume           kill switch
   approve [--always] <id>  approve a pending request
   deny <id>                deny a pending request
@@ -100,6 +104,24 @@ fn parse_selector(s: &str) -> link_core::protocol::WindowSelector {
     }
 }
 
+/// B4: render an Error frame. A coded refusal names its failure
+/// class and the likely cause, so a rotated client key is
+/// diagnosable from the client side instead of looking exactly
+/// like a dead device.
+fn print_error(message: &str, code: &Option<String>) {
+    match code.as_deref() {
+        Some(c @ ("bad_signature" | "unsigned_request")) => {
+            eprintln!(
+                "error: class={c} {message}: the device refused this client's signature; \
+                 the pinned client key does not match this client's key (a re-pair rotates \
+                 the pin). Re-pair this client or restore its previous key file."
+            );
+        }
+        Some(c) => eprintln!("error: class={c} {message}"),
+        None => eprintln!("error: {message}"),
+    }
+}
+
 fn print_approval(approval_id: &str, capability: &str, detail: &str) {
     eprintln!("approval required: id={approval_id} capability={capability} detail={detail}");
     eprintln!("(decide with: muse-link approve {approval_id} | muse-link approve --always {approval_id} | muse-link deny {approval_id})");
@@ -135,6 +157,20 @@ async fn main() -> Result<()> {
     } else {
         args
     };
+    // Arity for the file commands is validated BEFORE connecting
+    // (B3): read/write/list index their arguments directly in
+    // their handlers, so a missing argument (the classic case:
+    // `muse-link write <path>` with content piped to stdin)
+    // panicked the CLI with an index-out-of-bounds backtrace.
+    // A usage error exits non-zero and names the expected form.
+    match args[0].as_str() {
+        "read" if args.len() < 2 => anyhow::bail!("usage: muse-link read <path>"),
+        "list" if args.len() < 2 => anyhow::bail!("usage: muse-link list <path>"),
+        "write" if args.len() < 3 => anyhow::bail!(
+            "usage: muse-link write <path> <file> (use - as <file> to read the content from stdin)"
+        ),
+        _ => {}
+    }
     let relay_url = env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787");
     let link_id = env_or("MUSE_LINK_ID", "dev-link");
     let token = env_or("MUSE_LINK_TOKEN", "dev-token");
@@ -229,7 +265,7 @@ async fn main() -> Result<()> {
         match recv!() {
             Msg::Welcome { device_online, .. } => {
                 if !device_online {
-                    eprintln!("note: device offline; request will queue at the relay");
+                    eprintln!("note: class=device_offline device is offline; request will queue at the relay");
                 }
                 welcomed = true;
             }
@@ -268,8 +304,13 @@ async fn main() -> Result<()> {
                         }
                         break exit_code.unwrap_or(1);
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    Msg::Error { message, code, .. }
+                    if matches!(code.as_deref(), Some("bad_signature" | "unsigned_request")) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -288,8 +329,13 @@ async fn main() -> Result<()> {
                         print!("{content}");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    Msg::Error { message, code, .. }
+                    if matches!(code.as_deref(), Some("bad_signature" | "unsigned_request")) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -297,8 +343,20 @@ async fn main() -> Result<()> {
             }
         }
         "write" => {
-            let content = std::fs::read_to_string(&args[2])
-                .with_context(|| format!("read local file {}", args[2]))?;
+            // `-` as the file argument reads the content from
+            // stdin (B3), so `generate | muse-link write <path> -`
+            // works instead of panicking.
+            let content = if args[2] == "-" {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("read stdin")?;
+                buf
+            } else {
+                std::fs::read_to_string(&args[2])
+                    .with_context(|| format!("read local file {}", args[2]))?
+            };
             let id = link_core::new_id("write");
             send(&Msg::FileWrite { id: id.clone(), path: args[1].clone(), content });
             loop {
@@ -310,8 +368,13 @@ async fn main() -> Result<()> {
                         println!("wrote {path} (shadow: {})", shadow.as_deref().unwrap_or("none"));
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    Msg::Error { message, code, .. }
+                    if matches!(code.as_deref(), Some("bad_signature" | "unsigned_request")) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -332,8 +395,8 @@ async fn main() -> Result<()> {
                         }
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -345,12 +408,46 @@ async fn main() -> Result<()> {
             send(&Msg::StateGet { id: id.clone() });
             loop {
                 match recv!() {
-                    Msg::State { id: i, paused, device_name, os } if i == id => {
+                    Msg::State { id: i, paused, device_name, os, .. } if i == id => {
                         println!("device={device_name} os={os} paused={paused}");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    Msg::Error { message, code, .. }
+                    if matches!(code.as_deref(), Some("bad_signature" | "unsigned_request")) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "health" => {
+            let id = link_core::new_id("health");
+            send(&Msg::StateGet { id: id.clone() });
+            loop {
+                match recv!() {
+                    Msg::State { id: i, paused, device_name, os, recent_events } if i == id => {
+                        println!("device={device_name} os={os} paused={paused}");
+                        println!("recent link events (device connection log):");
+                        if recent_events.is_empty() {
+                            println!("  (none recorded)");
+                        }
+                        for e in &recent_events {
+                            println!("  {e}");
+                        }
+                        break 0;
+                    }
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    Msg::Error { message, code, .. }
+                    if matches!(code.as_deref(), Some("bad_signature" | "unsigned_request")) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -420,8 +517,8 @@ async fn main() -> Result<()> {
                         }
                         break exit_code.unwrap_or(1);
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -450,8 +547,8 @@ async fn main() -> Result<()> {
                         }
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -473,8 +570,8 @@ async fn main() -> Result<()> {
                         println!("proc_kill {proc_id} ok={ok}");
                         break if ok { 0 } else { 1 };
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -520,8 +617,8 @@ async fn main() -> Result<()> {
                         }
                         break if found { 0 } else { 1 };
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -552,8 +649,8 @@ async fn main() -> Result<()> {
                         println!("proc_write {proc_id} ok={ok} bytes={bytes}");
                         break if ok { 0 } else { 1 };
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -577,8 +674,8 @@ async fn main() -> Result<()> {
                         }
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -611,8 +708,8 @@ async fn main() -> Result<()> {
                         println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -637,8 +734,8 @@ async fn main() -> Result<()> {
                         }
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -661,8 +758,8 @@ async fn main() -> Result<()> {
                         println!("window_raised {handle} \"{title}\" ({process})");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -700,8 +797,8 @@ async fn main() -> Result<()> {
                         println!("{json}");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -733,8 +830,8 @@ async fn main() -> Result<()> {
                         println!("uia_action {a} ok");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -792,8 +889,8 @@ async fn main() -> Result<()> {
                         println!("input {k} ok");
                         break 0;
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -831,8 +928,8 @@ async fn main() -> Result<()> {
                         );
                         break if failed_index.is_none() { 0 } else { 1 };
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
@@ -881,8 +978,8 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    Msg::Error { id: i, message } if i.as_deref() == Some(&id) => {
-                        eprintln!("error: {message}");
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
                         break 1;
                     }
                     _ => {}
