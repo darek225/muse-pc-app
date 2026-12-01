@@ -265,7 +265,7 @@ async fn main() -> Result<()> {
         match recv!() {
             Msg::Welcome { device_online, .. } => {
                 if !device_online {
-                    eprintln!("note: class=device_offline device is offline; request will queue at the relay");
+                    eprintln!("note: class=device_offline device offline; request will queue at the relay");
                 }
                 welcomed = true;
             }
