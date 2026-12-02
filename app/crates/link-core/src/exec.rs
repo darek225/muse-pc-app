@@ -59,6 +59,7 @@ pub fn exec_stream(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::spawn::no_window(&mut builder);
         if let Some(dir) = &cwd {
             builder.current_dir(dir);
         }

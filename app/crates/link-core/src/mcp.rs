@@ -54,12 +54,15 @@ impl McpHost {
     }
 
     async fn spawn(srv: &McpServerCfg) -> Result<ServerProc> {
-        let mut child = Command::new(&srv.command)
+        let mut builder = Command::new(&srv.command);
+        builder
             .args(&srv.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        crate::spawn::no_window(&mut builder);
+        let mut child = builder
             .spawn()
             .with_context(|| format!("spawn mcp server {}", srv.name))?;
         let stdin = child.stdin.take().context("mcp stdin")?;
