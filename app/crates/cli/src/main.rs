@@ -18,6 +18,16 @@
 //!                                  print a proc's retained output tail
 //!   muse-link proc write <proc_id> <text>
 //!                                  write a line to a proc's stdin
+//!   muse-link driver start -- <cmd...>
+//!                                  start a resident driver proc and
+//!                                  wait for its ready line
+//!   muse-link driver call <proc_id> <request-json> [--timeout-ms N]
+//!                                  one request/response round trip
+//!                                  with the driver in <proc_id>;
+//!                                  the JSON supplies op + fields but
+//!                                  NOT id (the CLI assigns it)
+//!   muse-link driver stop <proc_id>
+//!                                  kill a driver proc
 //!   muse-link mcp-list             list MCP servers + tools
 //!   muse-link mcp-call <server> <tool> <json-args>
 //!   muse-link uia [--max-nodes N]  print the device UIA tree (JSON)
@@ -62,6 +72,18 @@ usage: muse-link <subcommand> ...
                            print retained tail + status metadata
   proc write <proc_id> <text>
                            write a line to the proc's stdin
+  driver start -- <cmd...> start a resident driver proc (full
+                           device command line after --) and wait
+                           for its ready line (120s); prints
+                           driver_ready proc_id=<id>
+  driver call <proc_id> <request-json> [--timeout-ms N]
+                           send one driver request and print ONLY
+                           the response JSON; the request JSON
+                           supplies op + fields but NOT id (the CLI
+                           assigns and injects it). Exit: 0 ok,
+                           3 driver answered ok:false, 4 timeout,
+                           5 proc not found / exited before answering
+  driver stop <proc_id>    kill a driver proc (proc-kill path)
   mcp-list                 list MCP servers + tools
   mcp-call <server> <tool> <json-args>
   uia [--max-nodes N] [--window <selector>]
@@ -122,6 +144,23 @@ fn print_error(message: &str, code: &Option<String>) {
     }
 }
 
+/// Fresh random-ish u64 request id for a driver call
+/// (SPEC_DRIVER.md): wall-clock nanoseconds mixed with the pid
+/// and a per-process counter, so concurrent CLI invocations and
+/// back-to-back calls never reuse an id within a proc's retained
+/// tail window.
+fn fresh_driver_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+    let id = nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if id == 0 { 1 } else { id }
+}
+
 fn print_approval(approval_id: &str, capability: &str, detail: &str) {
     eprintln!("approval required: id={approval_id} capability={capability} detail={detail}");
     eprintln!("(decide with: muse-link approve {approval_id} | muse-link approve --always {approval_id} | muse-link deny {approval_id})");
@@ -150,6 +189,23 @@ async fn main() -> Result<()> {
             "tail" => "proc-tail",
             "write" => "proc-write",
             other => anyhow::bail!("unknown proc subcommand: {other}"),
+        };
+        let mut v = vec![flat.to_string()];
+        v.extend(args[2..].iter().cloned());
+        v
+    } else if args[0] == "driver" {
+        // `driver` group: same normalization as `proc`
+        // (SPEC_DRIVER.md). Everything after the subcommand is
+        // passed through untouched, including the `--` separator
+        // of `driver start -- <cmd...>`.
+        if args.len() < 2 {
+            anyhow::bail!("usage: muse-link driver start|call|stop ...");
+        }
+        let flat = match args[1].as_str() {
+            "start" => "driver-start",
+            "call" => "driver-call",
+            "stop" => "driver-stop",
+            other => anyhow::bail!("unknown driver subcommand: {other}"),
         };
         let mut v = vec![flat.to_string()];
         v.extend(args[2..].iter().cloned());
@@ -647,6 +703,228 @@ async fn main() -> Result<()> {
                     }
                     Msg::ProcWritten { id: i, proc_id, ok, bytes } if i == id => {
                         println!("proc_write {proc_id} ok={ok} bytes={bytes}");
+                        break if ok { 0 } else { 1 };
+                    }
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        break 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "driver-start" => {
+            // muse-link driver start -- <cmd...>: the caller
+            // composes the full device command line (the VM-side
+            // wrapper knows the PC paths). Started via the
+            // proc_start path with timeout_s=0 (no timeout: a
+            // resident driver must not be reaped at the proc-start
+            // default of 300s), then the ready line is awaited on
+            // the SAME connection by polling proc_tail.
+            let rest: &[String] = if args.get(1).map(|s| s.as_str()) == Some("--") {
+                &args[2..]
+            } else {
+                &args[1..]
+            };
+            if rest.is_empty() {
+                anyhow::bail!("usage: muse-link driver start -- <cmd...>");
+            }
+            let id = link_core::new_id("driverstart");
+            send(&Msg::ProcStart {
+                id: id.clone(),
+                cmd: rest.join(" "),
+                cwd: None,
+                timeout_s: 0,
+            });
+            let mut proc_id: Option<String> = None;
+            let mut failed = false;
+            while proc_id.is_none() && !failed {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcStarted { id: i, proc_id: p } if i == id => {
+                        proc_id = Some(p);
+                    }
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {
+                        print_error(&message, &code);
+                        failed = true;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(proc_id) = proc_id else {
+                anyhow::bail!("driver start: proc_start was refused by the device");
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let mut result = 1;
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("driver start: timed out after 120s waiting for the ready line of {proc_id}");
+                    break;
+                }
+                let tid = link_core::new_id("drivertail");
+                send(&Msg::ProcTail { id: tid.clone(), proc_id: proc_id.clone(), lines: 2000 });
+                let mut tail: Option<(bool, String, Vec<String>)> = None;
+                while tail.is_none() {
+                    match recv!() {
+                        Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == tid => {
+                            print_approval(&approval_id, &capability, &detail);
+                        }
+                        Msg::ProcTailResult { id: i, found, status, lines, .. } if i == tid => {
+                            tail = Some((found, status, lines));
+                        }
+                        Msg::Error { id: i, message, code } if i.as_deref() == Some(&tid) => {
+                            print_error(&message, &code);
+                            tail = Some((false, "error".to_string(), Vec::new()));
+                        }
+                        _ => {}
+                    }
+                }
+                let (found, status, lines) = tail.unwrap();
+                if !found {
+                    eprintln!("driver start: proc {proc_id} not found on the device");
+                    break;
+                }
+                if let Some(ready) = link_core::driver::find_response(&lines, 0) {
+                    if ready.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                        println!("driver_ready proc_id={proc_id}");
+                        result = 0;
+                        break;
+                    }
+                }
+                if status == "exited" {
+                    eprintln!("driver start: proc {proc_id} exited before printing its ready line");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            result
+        }
+        "driver-call" => {
+            // muse-link driver call <proc_id> <request-json>
+            // [--timeout-ms N]: ONE connection; the CLI assigns
+            // the request id, writes the encoded request via
+            // proc_write, then polls proc_tail for the sentinel
+            // response. Stdout carries ONLY the response JSON.
+            if args.len() < 3 {
+                anyhow::bail!("usage: muse-link driver call <proc_id> <request-json> [--timeout-ms N]");
+            }
+            let mut timeout_ms: u64 = 60000;
+            let mut ti = 3;
+            while ti < args.len() {
+                if args[ti] == "--timeout-ms" && ti + 1 < args.len() {
+                    timeout_ms = args[ti + 1]
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("usage: muse-link driver call <proc_id> <request-json> [--timeout-ms N]"))?;
+                    ti += 2;
+                } else {
+                    anyhow::bail!("usage: muse-link driver call <proc_id> <request-json> [--timeout-ms N]");
+                }
+            }
+            let request: serde_json::Value = serde_json::from_str(&args[2])
+                .with_context(|| "parse request-json".to_string())?;
+            let op = request
+                .get("op")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!(
+                    "request JSON must be an object with an \"op\" string; do not supply \"id\" (the CLI assigns and injects it)"
+                ))?
+                .to_string();
+            let driver_id = fresh_driver_id();
+            let encoded = link_core::driver::encode_request(driver_id, &op, request);
+            let wid = link_core::new_id("driverwrite");
+            send(&Msg::ProcWrite {
+                id: wid.clone(),
+                proc_id: args[1].clone(),
+                data: format!("{encoded}\n"),
+            });
+            let mut written_ok = false;
+            let mut write_done = false;
+            while !write_done {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == wid => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcWritten { id: i, ok, .. } if i == wid => {
+                        written_ok = ok;
+                        write_done = true;
+                    }
+                    Msg::Error { id: i, message, code } if i.as_deref() == Some(&wid) => {
+                        print_error(&message, &code);
+                        write_done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !written_ok {
+                // The write itself failed: the proc is unknown or
+                // already exited (SPEC_DRIVER.md exit 5).
+                eprintln!("driver call: proc {} not found or exited before answering", args[1]);
+                5
+            } else {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            // Assigned exactly once, on the break path taken
+            // out of the poll loop below.
+            let result: i32;
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("driver call: timed out after {timeout_ms}ms waiting for response id={driver_id} from proc {}", args[1]);
+                    result = 4;
+                    break;
+                }
+                let tid = link_core::new_id("drivertail");
+                send(&Msg::ProcTail { id: tid.clone(), proc_id: args[1].clone(), lines: 2000 });
+                let mut tail: Option<(bool, String, Vec<String>)> = None;
+                while tail.is_none() {
+                    match recv!() {
+                        Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == tid => {
+                            print_approval(&approval_id, &capability, &detail);
+                        }
+                        Msg::ProcTailResult { id: i, found, status, lines, .. } if i == tid => {
+                            tail = Some((found, status, lines));
+                        }
+                        Msg::Error { id: i, message, code } if i.as_deref() == Some(&tid) => {
+                            print_error(&message, &code);
+                            tail = Some((false, "error".to_string(), Vec::new()));
+                        }
+                        _ => {}
+                    }
+                }
+                let (found, status, lines) = tail.unwrap();
+                if !found {
+                    eprintln!("driver call: proc {} not found on the device", args[1]);
+                    result = 5;
+                    break;
+                }
+                if let Some(resp) = link_core::driver::find_response(&lines, driver_id) {
+                    println!("{resp}");
+                    result = if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) { 0 } else { 3 };
+                    break;
+                }
+                if status == "exited" {
+                    eprintln!("driver call: proc {} exited before answering", args[1]);
+                    result = 5;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            result
+            }
+        }
+        "driver-stop" => {
+            if args.len() < 2 {
+                anyhow::bail!("usage: muse-link driver stop <proc_id>");
+            }
+            let id = link_core::new_id("driverstop");
+            send(&Msg::ProcKill { id: id.clone(), proc_id: args[1].clone() });
+            loop {
+                match recv!() {
+                    Msg::ApprovalRequest { approval_id, request_id, capability, detail } if request_id == id => {
+                        print_approval(&approval_id, &capability, &detail);
+                    }
+                    Msg::ProcKilled { id: i, proc_id, ok } if i == id => {
+                        println!("proc_kill {proc_id} ok={ok}");
                         break if ok { 0 } else { 1 };
                     }
                     Msg::Error { id: i, message, code } if i.as_deref() == Some(&id) => {

@@ -5,6 +5,7 @@
 pub mod api;
 pub mod audit;
 pub mod device;
+pub mod driver;
 pub mod keys;
 pub mod exec;
 pub mod files;
