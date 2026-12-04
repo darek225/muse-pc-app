@@ -311,6 +311,7 @@ impl ProcRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        crate::spawn::no_window(&mut builder);
         // Unix: the child leads its own process group so the
         // whole tree can be SIGKILLed by pgid (TreeControl).
         #[cfg(unix)]

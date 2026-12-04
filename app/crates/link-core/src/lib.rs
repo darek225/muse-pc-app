@@ -13,6 +13,7 @@ pub mod health;
 pub mod mcp;
 pub mod procs;
 pub mod protocol;
+pub mod spawn;
 pub mod tiers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
