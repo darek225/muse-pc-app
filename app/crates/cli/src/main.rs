@@ -227,8 +227,8 @@ async fn main() -> Result<()> {
         ),
         _ => {}
     }
-    let relay_url = env_or("MUSE_RELAY_URL", "ws://127.0.0.1:8787");
-    let link_id = env_or("MUSE_LINK_ID", "dev-link");
+    let relay_url = env_or("MUSE_RELAY_URL", link_core::device::DEFAULT_RELAY_URL);
+    let link_id = env_or("MUSE_LINK_ID", link_core::device::DEFAULT_LINK_ID);
     let token = env_or("MUSE_LINK_TOKEN", "dev-token");
     let pairing_code = std::env::var("MUSE_PAIRING_CODE").ok();
     // Client signing key (Slice E): load-or-create, never printed.

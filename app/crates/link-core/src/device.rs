@@ -74,6 +74,13 @@ pub type EventSink = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
 /// of 0 selects these defaults (tests override with small values).
 pub const DEFAULT_PING_INTERVAL_S: u64 = 25;
 pub const DEFAULT_READ_DEADLINE_S: u64 = 75;
+/// Built-in relay endpoint (Cloudflare). Env `MUSE_RELAY_URL`
+/// overrides. Until 2026-12-06 the fallback was a local relay at
+/// 127.0.0.1:8787, so any launch without env (plain shortcut) retried
+/// a dead local address forever and never reached the real relay.
+pub const DEFAULT_RELAY_URL: &str = "wss://muse-pc-relay.darekanderson.workers.dev";
+/// Built-in link id. Env `MUSE_LINK_ID` overrides.
+pub const DEFAULT_LINK_ID: &str = "dev-link";
 
 #[derive(Debug, Clone)]
 pub struct DeviceConfig {
@@ -93,8 +100,8 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            relay_url: "ws://127.0.0.1:8787".into(),
-            link_id: "dev-link".into(),
+            relay_url: DEFAULT_RELAY_URL.into(),
+            link_id: DEFAULT_LINK_ID.into(),
             token: "dev-token".into(),
             device_name: "DEV-PC".into(),
             data_dir: PathBuf::from(".muse-pc"),
