@@ -1,8 +1,8 @@
 # Muse PC
 
-A standalone Windows app that gives an AI agent a full, permissioned link to a PC, and puts the agent's chat on that PC. One install, one tray icon, one pause button.
+A standalone Windows app that gives Muse a full, permissioned link to a PC, and puts the Muse chat on that PC. One install, one tray icon, one pause button. It is built for Muse specifically, not as a generic agent bridge.
 
-The cloud agent thinks; the PC app acts. The goal is simple: let the agent do anything on the PC that a good engineer sitting at the keyboard could do, through whichever channel does it best, and cost essentially nothing while idle.
+The cloud agent thinks; the PC app acts. The goal is simple: let Muse do anything on the PC that a good engineer sitting at the keyboard could do, through whichever channel does it best, and cost essentially nothing while idle.
 
 Built and in daily use. It is how my agent runs my laptop: builds, renders, long jobs, and GUI work, from anywhere.
 
