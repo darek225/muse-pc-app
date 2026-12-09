@@ -12,7 +12,8 @@
 //
 // Usage:
 //   node raw.js --url ws://127.0.0.1:PORT --link dev-link \
-//     [--token dev-token] \
+//     [--token <token>]          relay token (or $MUSE_LINK_TOKEN;
+//                                required, no default) \
 //     [--code 123456]            pairing code to present in Hello
 //     [--keyfile <path>]         client key file (hex secret); its
 //                                pubkey rides the Hello and request
@@ -57,7 +58,7 @@ function has(name) { return process.argv.includes('--' + name); }
 
 const url = arg('url');
 const link = arg('link', 'dev-link');
-const token = arg('token', 'dev-token');
+const token = arg('token', process.env.MUSE_LINK_TOKEN || null);
 const code = arg('code', null);
 const keyfile = arg('keyfile', null);
 const timeoutMs = parseInt(arg('timeout', '15000'), 10);
@@ -67,6 +68,10 @@ const matchType = arg('match-type', null);
 if (!match && matchType) match = '"type":"' + matchType + '"';
 
 if (!url) { console.error('raw.js: --url is required'); process.exit(64); }
+if (!token) {
+  console.error('raw.js: relay token not configured: pass --token or set MUSE_LINK_TOKEN');
+  process.exit(64);
+}
 
 // ---- Ed25519 from a 32-byte seed (node:crypto) ----
 function keypairFromSeed(seed) {

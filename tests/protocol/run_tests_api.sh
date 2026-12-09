@@ -28,6 +28,10 @@
 # exit code = FAIL count.
 BIN="${BIN:?set BIN to the directory containing relay, agent and muse-link binaries}"
 LINK="${MUSE_LINK_ID:-dev-link}"
+# Relay token: the relay refuses to start and the agent/CLI refuse
+# to run without an explicitly configured token (no default), so
+# the suite sets a throwaway one for its local stack.
+export MUSE_LINK_TOKEN="${MUSE_LINK_TOKEN:-local-suite-token}"
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SROOT="$(mktemp -d "${TMPDIR:-/tmp}/muse-api.XXXXXX")"
 PASSN=0; FAILN=0
@@ -57,7 +61,7 @@ wait_line() { # file pattern [tenths]
   return 1
 }
 
-RELAY_ADDR="127.0.0.1:$RPORT" RELAY_STATE="$DIR/relay-state.json" \
+RELAY_TOKEN="$MUSE_LINK_TOKEN" RELAY_ADDR="127.0.0.1:$RPORT" RELAY_STATE="$DIR/relay-state.json" \
   "$BIN/relay" > "$DIR/relay.log" 2>&1 &
 echo $! > "$DIR/relay.pid"
 

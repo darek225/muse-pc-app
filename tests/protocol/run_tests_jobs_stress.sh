@@ -10,6 +10,10 @@
 # SUMMARY lines; exit code = FAIL count.
 BIN="${BIN:?set BIN to the directory containing relay, agent and muse-link binaries}"
 LINK="${MUSE_LINK_ID:-dev-link}"
+# Relay token: the relay refuses to start and the agent/CLI refuse
+# to run without an explicitly configured token (no default), so
+# the suite sets a throwaway one for its local stack.
+export MUSE_LINK_TOKEN="${MUSE_LINK_TOKEN:-local-suite-token}"
 export MUSE_LINK_ID="$LINK"
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAW="node $SUITE_DIR/raw.js"
@@ -36,7 +40,7 @@ start_stack() {
   local dir="$SROOT/$name"; mkdir -p "$dir/data"
   alloc_port; local port=$ALLOCATED; echo "$port" > "$dir/port"
   if [ -n "$tiers" ]; then printf '%s' "$tiers" > "$dir/data/tiers.json"; fi
-  RELAY_ADDR="127.0.0.1:$port" RELAY_STATE="$dir/relay-state.json" \
+  RELAY_TOKEN="$MUSE_LINK_TOKEN" RELAY_ADDR="127.0.0.1:$port" RELAY_STATE="$dir/relay-state.json" \
     "$BIN/relay" > "$dir/relay.log" 2>&1 &
   echo $! > "$dir/relay.pid"
   start_agent "$name" "$atmo"

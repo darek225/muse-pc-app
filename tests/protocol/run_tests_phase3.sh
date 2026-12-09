@@ -20,6 +20,10 @@
 # rejected by the relay, see RACE_EVIDENCE.md).
 BIN="${BIN:?set BIN to the directory containing relay, agent and muse-link binaries}"
 LINK="${MUSE_LINK_ID:-dev-link}"
+# Relay token: the relay refuses to start and the agent/CLI refuse
+# to run without an explicitly configured token (no default), so
+# the suite sets a throwaway one for its local stack.
+export MUSE_LINK_TOKEN="${MUSE_LINK_TOKEN:-local-suite-token}"
 export MUSE_LINK_ID="$LINK"
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAW="node $SUITE_DIR/raw.js"
@@ -46,7 +50,7 @@ start_stack() {
   local dir="$SROOT/$name"; mkdir -p "$dir/data"
   alloc_port; local port=$ALLOCATED; echo "$port" > "$dir/port"
   if [ -n "$tiers" ]; then printf '%s' "$tiers" > "$dir/data/tiers.json"; fi
-  RELAY_ADDR="127.0.0.1:$port" RELAY_STATE="$dir/relay-state.json" \
+  RELAY_TOKEN="$MUSE_LINK_TOKEN" RELAY_ADDR="127.0.0.1:$port" RELAY_STATE="$dir/relay-state.json" \
     "$BIN/relay" > "$dir/relay.log" 2>&1 &
   echo $! > "$dir/relay.pid"
   start_agent "$name" "$atmo"
@@ -323,7 +327,7 @@ fclient=$(cat "$SROOT/F/client.key")
 fdevice=$(cat "$SROOT/F/data/device.key")
 # Restart the relay with the same RELAY_STATE; agent reconnects.
 kill "$(cat "$SROOT/F/relay.pid")" 2>/dev/null; sleep 0.5
-RELAY_ADDR="127.0.0.1:$fport" RELAY_STATE="$SROOT/F/relay-state.json" \
+RELAY_TOKEN="$MUSE_LINK_TOKEN" RELAY_ADDR="127.0.0.1:$fport" RELAY_STATE="$SROOT/F/relay-state.json" \
   "$BIN/relay" > "$SROOT/F/relay2.log" 2>&1 &
 echo $! > "$SROOT/F/relay.pid"
 wait_connected F 2
@@ -445,7 +449,7 @@ if [ "$ec" = 0 ] && echo "$helpout" | grep -q "uia" && echo "$helpout" | grep -q
 # ================= Stack J: Q1 pre-device rejection ==============
 mkdir -p "$SROOT/J"
 alloc_port; jport=$ALLOCATED; echo "$jport" > "$SROOT/J/port"
-RELAY_ADDR="127.0.0.1:$jport" RELAY_STATE="$SROOT/J/relay-state.json" \
+RELAY_TOKEN="$MUSE_LINK_TOKEN" RELAY_ADDR="127.0.0.1:$jport" RELAY_STATE="$SROOT/J/relay-state.json" \
   "$BIN/relay" > "$SROOT/J/relay.log" 2>&1 &
 echo $! > "$SROOT/J/relay.pid"
 sleep 0.5

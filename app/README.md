@@ -20,12 +20,16 @@ The Tauri app (product) and the headless `agent` (dev harness) share
 ## Dev loop (verified 2026-11-16)
 
 ```sh
-RELAY_TOKEN=dev-token ./target/debug/relay &
+RELAY_TOKEN=local-test-token ./target/debug/relay &
 MUSE_AGENT_DATA=$PWD/dev-data ./target/debug/agent &
-export MUSE_RELAY_URL=ws://127.0.0.1:8787 MUSE_LINK_ID=dev-link MUSE_LINK_TOKEN=dev-token
+export MUSE_RELAY_URL=ws://127.0.0.1:8787 MUSE_LINK_ID=dev-link MUSE_LINK_TOKEN=local-test-token
 ./target/debug/muse-link state
 ./target/debug/muse-link exec 'echo hello from the device'
 ```
+
+The relay refuses to start without `RELAY_TOKEN`, and the agent and
+CLI refuse to run without `MUSE_LINK_TOKEN`: there is no default
+token anywhere. Pick any strong value, as long as all three agree.
 
 Device tiers live at `$MUSE_AGENT_DATA/tiers.json`
 (`{"map":{"exec":"allow","file_read":"allow","file_write":"allow"}}`);

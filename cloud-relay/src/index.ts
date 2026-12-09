@@ -52,6 +52,15 @@ function pairingCompletedFrame() {
   return JSON.stringify({ type: "pairing_completed" });
 }
 
+// Pairing brute-force limiter: after MAX_PAIRING_ATTEMPTS consecutive
+// failed pairing-code attempts in a room, the current pairing code is
+// burned (the device must announce a fresh one) and pairing attempts
+// are refused for PAIRING_COOLDOWN_MS. The counter and the cooldown
+// deadline are persisted in Durable Object storage, so client
+// reconnects and isolate evictions do not reset them.
+const MAX_PAIRING_ATTEMPTS = 5;
+const PAIRING_COOLDOWN_MS = 30_000;
+
 export class PairRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -80,6 +89,8 @@ export class PairRoom extends DurableObject {
       client_pubkey: null,
       pairing_completed_pending: false,
       expected_pairing_code: null,
+      pairing_attempts: 0,
+      pairing_cooldown_until: null,
     };
   }
 
@@ -114,6 +125,8 @@ export class PairRoom extends DurableObject {
       ["client_pubkey", c.client_pubkey],
       ["pairing_completed_pending", c.pairing_completed_pending],
       ["expected_pairing_code", c.expected_pairing_code],
+      ["pairing_attempts", c.pairing_attempts],
+      ["pairing_cooldown_until", c.pairing_cooldown_until],
     ];
     for (const [k, v] of entries) {
       this.sql.exec(
@@ -122,6 +135,34 @@ export class PairRoom extends DurableObject {
         JSON.stringify(v ?? null)
       );
     }
+  }
+
+  pairingLockedOut(state) {
+    return (
+      state.pairing_cooldown_until !== null &&
+      state.pairing_cooldown_until !== undefined &&
+      Date.now() < state.pairing_cooldown_until
+    );
+  }
+
+  // Record one failed pairing-code attempt. On reaching the limit,
+  // burn the current code and start the cooldown. Callers persist:
+  // every call site either saves immediately or reaches the saveState
+  // on its dirty path before returning.
+  notePairingFailure(state) {
+    state.pairing_attempts = (state.pairing_attempts || 0) + 1;
+    if (state.pairing_attempts >= MAX_PAIRING_ATTEMPTS) {
+      state.expected_pairing_code = null; // burned
+      state.pairing_attempts = 0;
+      state.pairing_cooldown_until = Date.now() + PAIRING_COOLDOWN_MS;
+    }
+  }
+
+  // A successful pairing, or the device announcing a fresh code,
+  // clears the limiter.
+  resetPairingLimiter(state) {
+    state.pairing_attempts = 0;
+    state.pairing_cooldown_until = null;
   }
 
   attachmentOf(ws) {
@@ -202,8 +243,10 @@ export class PairRoom extends DurableObject {
       ws.close(1008);
       return;
     }
-    const expectedToken = this.env.RELAY_TOKEN ?? "dev-token";
-    if (hello.token !== expectedToken) {
+    // Fail closed: there is no fallback token. If the RELAY_TOKEN
+    // secret is not set on the Worker, every hello is rejected.
+    const expectedToken = this.env.RELAY_TOKEN;
+    if (!expectedToken || hello.token !== expectedToken) {
       ws.close(1008);
       return;
     }
@@ -242,8 +285,10 @@ export class PairRoom extends DurableObject {
       }
       if (helloPairing !== null) {
         // Device announced (or replaced) its pairing code: persist
-        // it so it survives isolate eviction.
+        // it so it survives isolate eviction. A fresh announcement
+        // is also the recovery path out of a limiter burn/cooldown.
         state.expected_pairing_code = helloPairing;
+        this.resetPairingLimiter(state);
         dirty = true;
       }
       // Replacement: a different socket currently registered as the
@@ -291,29 +336,50 @@ export class PairRoom extends DurableObject {
     } else {
       // client
       let justPaired = false;
+      const lockedOut = this.pairingLockedOut(state);
       if (!state.paired) {
-        if (state.expected_pairing_code !== null) {
+        if (state.expected_pairing_code !== null && !lockedOut) {
           if (helloPairing !== null && helloPairing === state.expected_pairing_code) {
             state.paired = true;
             state.expected_pairing_code = null; // burned, persisted via saveState below
+            this.resetPairingLimiter(state);
             justPaired = true;
             dirty = true;
           } else {
+            // Wrong (or missing) code against a live expected code:
+            // count it toward the brute-force limiter and persist
+            // the counter before rejecting, so reconnects cannot
+            // reset it.
+            this.notePairingFailure(state);
+            this.saveState();
             ws.close(1008);
             return;
           }
         } else {
-          // Race fix: device has not announced a code yet.
+          // Race fix: device has not announced a code yet — or the
+          // code was burned by the limiter / pairing is in cooldown.
+          // Either way there is nothing to pair against.
           ws.close(1008);
           return;
         }
       } else if (state.expected_pairing_code !== null && helloPairing !== null) {
-        if (helloPairing === state.expected_pairing_code) {
+        if (!lockedOut && helloPairing === state.expected_pairing_code) {
           state.expected_pairing_code = null; // burned, persisted via saveState below
+          this.resetPairingLimiter(state);
           justPaired = true;
           dirty = true;
+        } else if (helloPairing !== state.expected_pairing_code) {
+          // Non-matching presented code on a paired room is ignored
+          // as before (the connection proceeds), but it counts
+          // toward the limiter: enough of them burn the outstanding
+          // rotation code and start the cooldown. Persisted via the
+          // saveState on the dirty path below.
+          this.notePairingFailure(state);
+          dirty = true;
         }
-        // Non-matching presented code on a paired room is ignored.
+        // A matching code presented during cooldown is not honored
+        // (no re-pair), but the already-paired client still connects
+        // normally.
       }
       const device = this.deviceSocket(ws);
       const deviceOnline = device !== null;
@@ -356,9 +422,11 @@ export class PairRoom extends DurableObject {
       if (type === "pairing_code") {
         if (parsed && typeof parsed.code === "string") {
           // Code rotation announced mid-session: persist the
-          // replacement so it survives isolate eviction.
+          // replacement so it survives isolate eviction. A fresh
+          // announcement also clears the pairing limiter.
           const state = this.loadState();
           state.expected_pairing_code = parsed.code;
+          this.resetPairingLimiter(state);
           this.saveState();
         }
         return; // never forwarded

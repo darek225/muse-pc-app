@@ -172,7 +172,11 @@ fn pairing_completed_frame() -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let addr = std::env::var("RELAY_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
-    let token = std::env::var("RELAY_TOKEN").unwrap_or_else(|_| "dev-token".into());
+    // Fail closed: the relay refuses to start without an explicitly
+    // configured token; there is no default credential.
+    let token = std::env::var("RELAY_TOKEN").map_err(|_| {
+        anyhow::anyhow!("relay token not configured: set the RELAY_TOKEN environment variable")
+    })?;
     let state_path = PathBuf::from(
         std::env::var("RELAY_STATE").unwrap_or_else(|_| "relay-state.json".into()),
     );

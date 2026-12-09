@@ -37,7 +37,11 @@ async fn main() -> Result<()> {
     let cfg = DeviceConfig {
         relay_url: env_or("MUSE_RELAY_URL", link_core::device::DEFAULT_RELAY_URL),
         link_id: env_or("MUSE_LINK_ID", link_core::device::DEFAULT_LINK_ID),
-        token: env_or("MUSE_LINK_TOKEN", "dev-token"),
+        token: std::env::var("MUSE_LINK_TOKEN").map_err(|_| {
+            anyhow::anyhow!(
+                "relay token not configured: set the MUSE_LINK_TOKEN environment variable"
+            )
+        })?,
         device_name: env_or("MUSE_DEVICE_NAME", "DEV-PC"),
         data_dir,
         approval_timeout_s,

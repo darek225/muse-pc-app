@@ -102,7 +102,10 @@ impl Default for DeviceConfig {
         Self {
             relay_url: DEFAULT_RELAY_URL.into(),
             link_id: DEFAULT_LINK_ID.into(),
-            token: "dev-token".into(),
+            // No default credential: an empty token is rejected by
+            // Device::new with a clear configuration error. Callers
+            // must supply the relay token explicitly (MUSE_LINK_TOKEN).
+            token: String::new(),
             device_name: "DEV-PC".into(),
             data_dir: PathBuf::from(".muse-pc"),
             approval_timeout_s: 120,
@@ -259,6 +262,11 @@ fn gen_pairing_code() -> String {
 
 impl Device {
     pub fn new(mut cfg: DeviceConfig, events: EventSink) -> Result<Arc<Self>> {
+        if cfg.token.is_empty() {
+            anyhow::bail!(
+                "relay token not configured: set the MUSE_LINK_TOKEN environment variable"
+            );
+        }
         std::fs::create_dir_all(&cfg.data_dir)?;
         let tiers = std::fs::read_to_string(cfg.data_dir.join("tiers.json"))
             .ok()

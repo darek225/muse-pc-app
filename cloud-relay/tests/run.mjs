@@ -12,8 +12,15 @@ import WebSocket from "ws";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8791;
+const BARE_PORT = 8793;
 const BASE = `http://127.0.0.1:${PORT}`;
-const TOKEN = "dev-token";
+// The Worker fails closed when RELAY_TOKEN is unset, so the suite
+// configures an explicit throwaway token on its wrangler instance
+// (passed via --var in startServer) and presents it in every hello.
+const TOKEN = "test-relay-token";
+// The pre-fix fallback value, assembled so this file does not carry
+// the literal: C6 asserts it is rejected when no token is set.
+const OLD_FALLBACK = ["dev", "token"].join("-");
 const runId =
   Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
 const link = (name) => `${name}-${runId}`;
@@ -53,11 +60,11 @@ function assert(cond, msg) {
 }
 
 class Conn {
-  constructor(linkId) {
+  constructor(linkId, port = PORT) {
     this.frames = [];
     this.closed = false;
     this.closeCode = null;
-    const url = `ws://127.0.0.1:${PORT}/?link=${encodeURIComponent(linkId)}`;
+    const url = `ws://127.0.0.1:${port}/?link=${encodeURIComponent(linkId)}`;
     this.ws = new WebSocket(url);
     this.ws.on("message", (d) => {
       const t = d.toString();
@@ -131,15 +138,15 @@ function clientHello(linkId, extra = {}) {
   return { token: TOKEN, role: "client", link_id: linkId, ...extra };
 }
 
-async function connectHello(linkId, helloObj) {
-  const c = track(new Conn(linkId));
+async function connectHello(linkId, helloObj, port) {
+  const c = track(new Conn(linkId, port));
   await c.hello(helloObj);
   return c;
 }
 
 // Socket closes without a welcome frame.
-async function expectClose(linkId, helloObj, desc) {
-  const c = track(new Conn(linkId));
+async function expectClose(linkId, helloObj, desc, port) {
+  const c = track(new Conn(linkId, port));
   await c.hello(helloObj);
   const closed = await c.waitClosed(5000);
   assert(closed, `${desc}: socket did not close`);
@@ -156,20 +163,19 @@ const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-relay-test-"));
 console.log(`persist dir: ${persistDir}`);
 console.log(`run id: ${runId}`);
 
-async function startServer() {
-  const child = spawn(
-    "npx",
-    ["wrangler", "dev", "--port", String(PORT), "--persist-to", persistDir],
-    {
-      cwd: rootDir,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "true", WRANGLER_SEND_METRICS: "false" },
-    }
-  );
+async function startServer({ port = PORT, withToken = true, persist = persistDir } = {}) {
+  const args = ["wrangler", "dev", "--port", String(port), "--persist-to", persist];
+  if (withToken) args.push("--var", `RELAY_TOKEN:${TOKEN}`);
+  const child = spawn("npx", args, {
+    cwd: rootDir,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, CI: "true", WRANGLER_SEND_METRICS: "false" },
+  });
   let log = "";
   child.stdout.on("data", (d) => (log += d.toString()));
   child.stderr.on("data", (d) => (log += d.toString()));
+  const base = `http://127.0.0.1:${port}`;
   const start = Date.now();
   while (Date.now() - start < 90000) {
     if (child.exitCode !== null) {
@@ -178,7 +184,7 @@ async function startServer() {
       );
     }
     try {
-      const r = await fetch(`${BASE}/`);
+      const r = await fetch(`${base}/`);
       if (r) {
         try {
           await r.text();
@@ -191,7 +197,7 @@ async function startServer() {
   throw new Error(`wrangler dev not ready in 90s: ${log.slice(-2500)}`);
 }
 
-async function stopServer(child) {
+async function stopServer(child, port = PORT) {
   if (!child || child.exitCode !== null) return;
   try {
     process.kill(-child.pid, "SIGTERM");
@@ -218,7 +224,7 @@ async function stopServer(child) {
   const t0 = Date.now();
   while (Date.now() - t0 < 15000) {
     try {
-      await fetch(`${BASE}/`);
+      await fetch(`http://127.0.0.1:${port}/`);
       await sleep(300);
     } catch {
       return;
@@ -559,6 +565,42 @@ try {
     assert(f1.id === "b1" && f2.id === "b1", "broadcast payload mismatch");
   });
 
+  // (12) pairing limiter: 5 consecutive wrong codes burn the code,
+  // the correct code is then rejected too, and a fresh code
+  // announced by the device pairs again (the recovery path).
+  await runTest("C7.1 pairing limiter burns code, fresh code recovers", async () => {
+    const id = link("lim1");
+    const d = await connectHello(
+      id,
+      deviceHello(id, { pubkey: `dev-${runId}`, pairing_code: "111111" })
+    );
+    await d.waitWelcome();
+    for (let i = 0; i < 5; i++) {
+      await expectClose(
+        id,
+        clientHello(id, { pairing_code: "000000", client_pubkey: `g-${runId}` }),
+        `wrong code attempt ${i + 1}`
+      );
+    }
+    // The 5th failure burned the code: even the correct code is
+    // now rejected (room unpaired, nothing to pair against).
+    await expectClose(
+      id,
+      clientHello(id, { pairing_code: "111111", client_pubkey: `g-${runId}` }),
+      "burned code rejects the correct code"
+    );
+    // Device announces a fresh code: pairing works again.
+    d.send({ type: "pairing_code", code: "222222" });
+    await sleep(650);
+    const c = await connectHello(
+      id,
+      clientHello(id, { pairing_code: "222222", client_pubkey: `limC-${runId}` })
+    );
+    const w = await c.waitWelcome();
+    assert(w.device_online === true, "fresh-code client welcome device_online != true");
+    await d.waitFor((f) => f.type === "pairing_completed", 5000, "pairing_completed after fresh code");
+  });
+
   // C2 setup (last phase-1 step): pair with device offline, queue 2.
   await runTest("C2.0 setup: offline pairing + queue 2 before restart", async () => {
     const d = await connectHello(
@@ -779,6 +821,43 @@ try {
     assert(iCompleted >= 0, "rotated code produced no pairing_completed");
     assert(iCompleted < iKey, "rotated re-pair order: pairing_completed must precede client_key");
   });
+
+  // ---------- C6: no RELAY_TOKEN configured -> fail closed ----------
+  // A second wrangler instance WITHOUT the --var token: the Worker
+  // must reject every hello, including one presenting the pre-fix
+  // fallback string and one presenting this suite's real token.
+  const barePersist = fs.mkdtempSync(path.join(os.tmpdir(), "muse-relay-bare-"));
+  let bare = null;
+  try {
+    bare = await startServer({ port: BARE_PORT, withToken: false, persist: barePersist });
+    console.log("wrangler dev ready (bare, no token configured)");
+    await runTest("C6.1 unset relay token rejects the old fallback value", async () => {
+      const id = link("bare1");
+      await expectClose(
+        id,
+        { token: OLD_FALLBACK, role: "device", link_id: id },
+        "unset token must reject the old fallback",
+        BARE_PORT
+      );
+    });
+    await runTest("C6.2 unset relay token rejects any presented token", async () => {
+      const id = link("bare2");
+      await expectClose(
+        id,
+        { token: TOKEN, role: "device", link_id: id },
+        "unset token must reject a device hello",
+        BARE_PORT
+      );
+      await expectClose(
+        id,
+        { token: TOKEN, role: "client", link_id: id },
+        "unset token must reject a client hello",
+        BARE_PORT
+      );
+    });
+  } finally {
+    if (bare) await stopServer(bare, BARE_PORT);
+  }
 } catch (e) {
   record("harness", false, String(e && e.message ? e.message : e).slice(0, 800));
 } finally {

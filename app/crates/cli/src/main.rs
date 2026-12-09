@@ -229,7 +229,14 @@ async fn main() -> Result<()> {
     }
     let relay_url = env_or("MUSE_RELAY_URL", link_core::device::DEFAULT_RELAY_URL);
     let link_id = env_or("MUSE_LINK_ID", link_core::device::DEFAULT_LINK_ID);
-    let token = env_or("MUSE_LINK_TOKEN", "dev-token");
+    let token = std::env::var("MUSE_LINK_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "relay token not configured: set the MUSE_LINK_TOKEN environment variable"
+            )
+        })?;
     let pairing_code = std::env::var("MUSE_PAIRING_CODE").ok();
     // Client signing key (Slice E): load-or-create, never printed.
     let client_key = {
